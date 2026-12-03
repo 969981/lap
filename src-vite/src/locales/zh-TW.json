@@ -521,6 +521,8 @@
     "type_video": "影片",
     "type_videos": "影片",
     "select_title": "選取",
+    "bulk_actions": "批量操作",
+    "selected_items": "選取項目",
     "favorite_all": "加入我的最愛",
     "unfavorite_all": "取消我的最愛",
     "file_actions": "檔案動作",
@@ -528,9 +530,11 @@
     "organize": "整理",
     "more_actions": "更多動作",
     "dedup": {
+      "trash_selected": "將選取項目移至垃圾桶",
+      "delete_selected": "刪除選取項目",
       "keep_rules": {
+        "description": "將按下方優先順序自動保留檔案。",
         "title": "保留規則",
-        "priority_order": "優先順序",
         "folders": "優先保留資料夾",
         "subfolders": "包含子資料夾。清單中越靠前，優先順序越高",
         "folders_skipped": "未設定，已略過",
@@ -588,7 +592,7 @@
       "trash_all": "全部移到垃圾桶",
       "delete_all": "全部刪除",
       "no_removable_files": "沒有可移到垃圾桶的可移除項目",
-      "removable_copies_summary": "{count} 個可移除複本 · {size}",
+      "removable_items_summary": "{count} 個可移除項目 · {size}",
       "similar_items_summary": "{count} 個相似項目 · {size}"
     }
   },
@@ -806,6 +810,9 @@
       "no_files": "沒有可匯入的檔案。請確認拖放的是支援的相片檔。"
     },
     "manage_libraries": {
+      "items": "項目",
+      "size": "大小",
+      "description": "使用不同的庫，分別管理工作、生活等照片和影片。",
       "title": "管理媒體庫",
       "libraries": "媒體庫",
       "default": "預設",
@@ -882,6 +889,7 @@
       "error": "無法重新命名檔案。"
     },
     "batch_rename": {
+      "rename": "重新命名",
       "title": "批次重新命名",
       "name": "名稱",
       "placeholder": "新名稱",
@@ -1152,6 +1160,7 @@
     "capture": "拍攝資訊",
     "source_metadata": "其他資訊",
     "detail_fields": {
+      "highlightCorrection": "高光修正",
       "title": "標題",
       "headline": "內容標題",
       "creator": "作者",
@@ -1212,6 +1221,8 @@
     "true_north": "真北",
     "magnetic_north": "磁北",
     "camera_settings": "相機設定",
+    "show_camera_parameters": "顯示相機參數",
+    "camera_settings_hint": "顯示照片中記錄的相機參數，欄位因相機廠商而異。",
     "all_brands": "全部"
   },
   "map": {

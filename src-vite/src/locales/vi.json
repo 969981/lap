@@ -521,6 +521,8 @@
     "type_video": "Video",
     "type_videos": "Video",
     "select_title": "Lựa chọn",
+    "bulk_actions": "Thao tác hàng loạt",
+    "selected_items": "Mục đã chọn",
     "favorite_all": "Yêu thích",
     "unfavorite_all": "Bỏ yêu thích",
     "file_actions": "Thao tác với tệp",
@@ -528,9 +530,11 @@
     "organize": "Phân loại",
     "more_actions": "Thao tác khác",
     "dedup": {
+      "trash_selected": "Chuyển mục đã chọn vào thùng rác",
+      "delete_selected": "Xóa mục đã chọn",
       "keep_rules": {
+        "description": "Các tệp được tự động giữ theo thứ tự ưu tiên bên dưới.",
         "title": "Quy tắc giữ lại",
-        "priority_order": "Thứ tự ưu tiên",
         "folders": "Thư mục ưu tiên",
         "subfolders": "Bao gồm thư mục con. Mục ở trên trong danh sách được ưu tiên",
         "folders_skipped": "Chưa đặt, bỏ qua",
@@ -588,7 +592,7 @@
       "trash_all": "Chuyển tất cả vào thùng rác",
       "delete_all": "Xóa tất cả",
       "no_removable_files": "Không có mục nào có thể chuyển vào thùng rác",
-      "removable_copies_summary": "{count} bản sao có thể gỡ bỏ · {size}",
+      "removable_items_summary": "{count} mục có thể gỡ bỏ · {size}",
       "similar_items_summary": "{count} mục tương tự · {size}"
     }
   },
@@ -806,6 +810,9 @@
       "no_files": "Không nhập được tệp nào. Hãy chắc chắn bạn đang thả các tệp ảnh được hỗ trợ."
     },
     "manage_libraries": {
+      "items": "Mục",
+      "size": "Kích thước",
+      "description": "Quản lý ảnh và video công việc, cá nhân, v.v. trong các thư viện riêng.",
       "title": "Quản lý thư viện",
       "libraries": "Thư viện",
       "default": "Mặc định",
@@ -882,6 +889,7 @@
       "error": "Không thể đổi tên tệp."
     },
     "batch_rename": {
+      "rename": "Đổi tên",
       "title": "Đổi tên hàng loạt",
       "name": "Tên",
       "placeholder": "Tên mới",
@@ -1152,6 +1160,7 @@
     "capture": "Thông tin chụp",
     "source_metadata": "Thông tin khác",
     "detail_fields": {
+      "highlightCorrection": "Hiệu chỉnh vùng sáng",
       "title": "Tiêu đề gốc",
       "headline": "Tiêu đề phụ",
       "creator": "Người tạo",
@@ -1212,6 +1221,8 @@
     "true_north": "Bắc thực",
     "magnetic_north": "Bắc từ",
     "camera_settings": "Cài đặt máy ảnh",
+    "show_camera_parameters": "Hiển thị thông số máy ảnh",
+    "camera_settings_hint": "Hiển thị các thông số máy ảnh được ghi trong ảnh. Các trường có sẵn tùy thuộc vào nhà sản xuất.",
     "all_brands": "Tất cả"
   },
   "map": {

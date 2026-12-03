@@ -521,6 +521,8 @@
     "type_video": "Video",
     "type_videos": "Videos",
     "select_title": "Selection",
+    "bulk_actions": "Bulk actions",
+    "selected_items": "Selected items",
     "favorite_all": "Favorite",
     "unfavorite_all": "Unfavorite",
     "file_actions": "File actions",
@@ -528,9 +530,11 @@
     "organize": "Organize",
     "more_actions": "More actions",
     "dedup": {
+      "trash_selected": "Move selected to trash",
+      "delete_selected": "Delete selected",
       "keep_rules": {
+        "description": "Files are kept automatically according to the priority order below.",
         "title": "Keep rules",
-        "priority_order": "Priority order",
         "folders": "Preferred folders",
         "subfolders": "Includes subfolders. Higher in the list wins",
         "folders_skipped": "None set, skipped",
@@ -588,7 +592,7 @@
       "trash_all": "Move all to trash",
       "delete_all": "Delete all",
       "no_removable_files": "No removable items to move to trash",
-      "removable_copies_summary": "{count} removable copies · {size}",
+      "removable_items_summary": "{count} removable items · {size}",
       "similar_items_summary": "{count} similar items · {size}"
     }
   },
@@ -806,6 +810,9 @@
       "no_files": "No files could be imported. Make sure you are dropping supported photo files."
     },
     "manage_libraries": {
+      "items": "Items",
+      "size": "Size",
+      "description": "Keep work, personal, and other photos and videos in separate libraries.",
       "title": "Manage libraries",
       "libraries": "Libraries",
       "default": "Default",
@@ -882,6 +889,7 @@
       "error": "Failed to rename file."
     },
     "batch_rename": {
+      "rename": "Rename",
       "title": "Batch Rename",
       "name": "Name",
       "placeholder": "New name",
@@ -1152,6 +1160,7 @@
     "capture": "Capture",
     "source_metadata": "Other Details",
     "detail_fields": {
+      "highlightCorrection": "Highlight correction",
       "title": "Title",
       "headline": "Headline",
       "creator": "Creator",
@@ -1212,6 +1221,8 @@
     "true_north": "True north",
     "magnetic_north": "Magnetic north",
     "camera_settings": "Camera settings",
+    "show_camera_parameters": "Show camera parameters",
+    "camera_settings_hint": "Show camera parameters recorded in the photo. Available fields vary by manufacturer.",
     "all_brands": "All"
   },
   "map": {

@@ -521,6 +521,8 @@
     "type_video": "Vídeo",
     "type_videos": "Vídeos",
     "select_title": "Selección",
+    "bulk_actions": "Acciones masivas",
+    "selected_items": "Elementos seleccionados",
     "favorite_all": "Favorito",
     "unfavorite_all": "Quitar",
     "file_actions": "Acciones de archivo",
@@ -528,9 +530,11 @@
     "organize": "Organizar",
     "more_actions": "Más acciones",
     "dedup": {
+      "trash_selected": "Mover seleccionados a la papelera",
+      "delete_selected": "Eliminar seleccionados",
       "keep_rules": {
+        "description": "Los archivos se conservan automáticamente según el orden de prioridad siguiente.",
         "title": "Reglas de conservación",
-        "priority_order": "Orden de prioridad",
         "folders": "Carpetas preferidas",
         "subfolders": "Incluye subcarpetas. Los primeros de la lista tienen prioridad",
         "folders_skipped": "Sin carpetas, se omite",
@@ -588,7 +592,7 @@
       "trash_all": "Mover todo a la papelera",
       "delete_all": "Eliminar todo",
       "no_removable_files": "No hay elementos eliminables para mover a la papelera",
-      "removable_copies_summary": "{count} copias eliminables · {size}",
+      "removable_items_summary": "{count} elementos eliminables · {size}",
       "similar_items_summary": "{count} elementos similares · {size}"
     }
   },
@@ -806,6 +810,9 @@
       "no_files": "No se pudieron importar archivos. Asegúrate de soltar archivos de fotos compatibles."
     },
     "manage_libraries": {
+      "items": "Elementos",
+      "size": "Tamaño",
+      "description": "Gestiona fotos y vídeos de trabajo, personales, etc. en bibliotecas separadas.",
       "title": "Gestionar bibliotecas",
       "libraries": "Bibliotecas",
       "default": "Predeterminada",
@@ -882,6 +889,7 @@
       "error": "No se pudo renombrar el archivo."
     },
     "batch_rename": {
+      "rename": "Renombrar",
       "title": "Renombrar en lote",
       "name": "Nombre",
       "placeholder": "Nuevo nombre",
@@ -1152,6 +1160,7 @@
     "capture": "Captura",
     "source_metadata": "Otra información",
     "detail_fields": {
+      "highlightCorrection": "Corrección de luces altas",
       "title": "Título",
       "headline": "Titular",
       "creator": "Autor",
@@ -1212,6 +1221,8 @@
     "true_north": "Norte verdadero",
     "magnetic_north": "Norte magnético",
     "camera_settings": "Ajustes de cámara",
+    "show_camera_parameters": "Mostrar parámetros de la cámara",
+    "camera_settings_hint": "Muestra los parámetros de la cámara guardados en la foto. Los campos disponibles varían según el fabricante.",
     "all_brands": "Todas"
   },
   "map": {

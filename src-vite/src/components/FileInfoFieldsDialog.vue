@@ -1,12 +1,9 @@
 <template>
-  <ModalDialog class="w-115" :title="$t('file_info.customize_fields')" position-key="file-info-fields" @cancel="emit('cancel')">
-    <div class="overflow-y-auto max-h-[65vh] space-y-2 p-1 select-none">
-      <section aria-labelledby="info-fields-general-heading" class="ui-section">
-        <div class="ui-section-header">
-          <span id="info-fields-general-heading" class="ui-section-title">{{ $t('file_info.general') }}</span>
-        </div>
+  <ModalDialog class="w-120" :title="$t('file_info.customize_fields')" position-key="file-info-fields" @cancel="emit('cancel')">
+    <div class="overflow-y-auto max-h-[65vh] select-none mb-1">
+      <section :aria-label="$t('file_info.general')" class="ui-section">
         <div class="ui-section-row">
-          <div class="flex flex-col gap-0.5 text-xs leading-5">{{ $t('file_info.field_preset') }}</div>
+          <div>{{ $t('file_info.field_preset') }}</div>
           <select class="select select-bordered select-sm w-auto min-w-0 max-w-[65%]" :value="preset" @change="applyPreset(($event.target as HTMLSelectElement).value)">
             <option value="default">{{ $t('file_info.fields_default') }}</option>
             <option value="all">{{ $t('file_info.fields_all') }}</option>
@@ -14,48 +11,26 @@
           </select>
         </div>
         <label class="ui-section-row cursor-pointer">
-          <div class="flex flex-col gap-0.5 text-xs leading-5">{{ $t('file_info.hide_empty_fields') }}</div>
+          <div>{{ $t('file_info.hide_empty_fields') }}</div>
           <input v-model="config.infoPanel.hideEmptyFields" type="checkbox" class="toggle toggle-primary toggle-sm shrink-0" />
         </label>
       </section>
-      <section v-for="group in fileInfoFieldGroups" :key="group.key" class="rounded-box p-2 space-y-2 bg-base-300/30 border border-base-content/5" :aria-labelledby="`info-fields-${group.key}`">
-        <div class="flex items-center justify-between gap-2">
-          <h2 :id="`info-fields-${group.key}`" class="flex items-center font-bold uppercase text-xs tracking-widest text-base-content/30">{{ $t(group.label) }}</h2>
-          <button
-            v-if="group.key === 'cameraSettings'"
-            type="button"
-            class="text-xs text-primary hover:underline cursor-pointer"
-            @click="toggleVisibleCameraSettings"
-          >
-            {{ allVisibleCameraSettingsSelected ? $t('menu.select.none') : $t('menu.select.all') }}
-          </button>
+      <section v-for="group in fileInfoFieldGroups" :key="group.key" class="ui-section" :aria-labelledby="`info-fields-${group.key}`">
+        <div class="ui-section-header">
+          <h2 :id="`info-fields-${group.key}`">{{ $t(group.label) }}</h2>
         </div>
-        <div v-if="group.key === 'cameraSettings'" class="flex flex-wrap gap-1">
-          <button
-            v-for="brand in cameraBrandFilterOptions"
-            :key="brand.key"
-            type="button"
-            class="px-2 py-0.5 rounded-full text-xs transition-colors cursor-pointer"
-            :class="selectedCameraBrand === brand.key
-              ? 'bg-primary text-primary-content font-medium'
-              : 'bg-base-content/10 text-base-content/70 hover:bg-base-content/15'"
-            @click="selectedCameraBrand = brand.key"
-          >
-            {{ brand.key === 'all' ? $t('file_info.all_brands') : brand.label }}
-          </button>
-        </div>
-        <div class="grid grid-cols-2 gap-x-3 gap-y-2">
-          <label v-for="field in visibleFieldsFor(group)" :key="field.key" class="flex items-center gap-2 text-xs">
+        <div class="grid gap-x-3 gap-y-2" :class="group.key === 'cameraSettings' ? 'grid-cols-1' : 'grid-cols-2'">
+          <div v-for="field in group.fields" :key="field.key" class="flex items-center gap-1">
+          <label class="flex items-center gap-2 text-xs">
             <input type="checkbox" class="checkbox checkbox-primary checkbox-xs shrink-0"
               :checked="selected.includes(field.key)"
               @change="toggle(field.key, ($event.target as HTMLInputElement).checked)" />
             <span>{{ field.label === 'GPS' ? 'GPS' : $t(field.label) }}</span>
           </label>
+          <InfoTooltip v-if="group.key === 'cameraSettings'" :label="$t(field.label)" :text="$t('file_info.camera_settings_hint')" />
+          </div>
         </div>
       </section>
-    </div>
-    <div class="flex justify-end gap-2 pt-4 select-none">
-      <button class="t-button-primary" @click="emit('cancel')">{{ $t('msgbox.close') }}</button>
     </div>
   </ModalDialog>
 </template>
@@ -63,41 +38,19 @@
 <script setup lang="ts">
 import { computed, ref, watch, onMounted, onBeforeUnmount } from 'vue';
 import ModalDialog from '@/components/ModalDialog.vue';
+import InfoTooltip from '@/components/InfoTooltip.vue';
 import { config } from '@/common/config';
 import {
   fileInfoFieldGroups,
   allFileInfoFields,
   defaultFileInfoFields,
   normalizeFileInfoFields,
-  cameraSettingsBrands,
-  filterCameraSettingsFields,
-  type CameraSettingsBrand,
 } from '@/common/fileInfoFields';
 import { useUIStore } from '@/stores/uiStore';
 
 const emit = defineEmits(['cancel']);
 const uiStore = useUIStore();
 const selected = computed(() => normalizeFileInfoFields(config.infoPanel.fields));
-const selectedCameraBrand = ref<'all' | CameraSettingsBrand>('all');
-const cameraBrandFilterOptions: ReadonlyArray<{ key: 'all' | CameraSettingsBrand; label: string }> = [
-  { key: 'all', label: 'All' },
-  ...cameraSettingsBrands,
-];
-const visibleCameraSettingsFields = computed(() => filterCameraSettingsFields(selectedCameraBrand.value));
-const allVisibleCameraSettingsSelected = computed(() =>
-  visibleCameraSettingsFields.value.length > 0
-  && visibleCameraSettingsFields.value.every(field => selected.value.includes(field.key))
-);
-function visibleFieldsFor(group: (typeof fileInfoFieldGroups)[number]) {
-  return group.key === 'cameraSettings' ? visibleCameraSettingsFields.value : group.fields;
-}
-function toggleVisibleCameraSettings() {
-  const keys = visibleCameraSettingsFields.value.map(field => field.key);
-  const next = allVisibleCameraSettingsSelected.value
-    ? selected.value.filter(key => !keys.includes(key))
-    : [...selected.value, ...keys];
-  config.infoPanel.fields = normalizeFileInfoFields(next);
-}
 const matchesFields = (fields: string[]) => selected.value.length === fields.length && fields.every(key => selected.value.includes(key));
 const preset = ref(matchesFields(defaultFileInfoFields) ? 'default' : matchesFields(allFileInfoFields) ? 'all' : 'custom');
 watch(selected, () => { preset.value = 'custom'; }, { flush: 'sync' });
