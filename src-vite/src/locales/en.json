@@ -1,5 +1,7 @@
 {
   "sidebar": {
+    "show_sidebar": "Show sidebar",
+    "hide_sidebar": "Hide sidebar",
     "library": "Library",
     "album": "Albums",
     "tag": "Tags",
@@ -438,6 +440,7 @@
       "tagged": "Tagged",
       "untagged": "Untagged",
       "reset": "Reset filters",
+      "no_filter": "No filter",
       "rated": "Rated",
       "remove": "Remove filter",
       "clear_all": "Clear all",
