@@ -719,6 +719,11 @@
   </div>
 </template>
 
+<script lang="ts">
+// Shared across component remounts, reset when the application exits.
+const folderFocusHistory = new Map<string, number>();
+</script>
+
 <script setup lang="ts">
 import ToolbarSearch from '@/components/ToolbarSearch.vue';
 import FilterPanel from '@/components/FilterPanel.vue';
@@ -1475,6 +1480,37 @@ async function restoreSelectionAfterFileListRefresh() {
   }
 }
 
+// Session-only selection memory. Album titles and their root folders share a key.
+let displayedFolderFocusKey: string | null = null;
+
+function rememberFolderFocus() {
+  if (!displayedFolderFocusKey || !contentReady.value || isLoading.value
+    || pendingFocusedFileId || pendingSelectionRestore || tempViewMode.value !== 'none') return;
+  const file = fileList.value[selectedItemIndex.value];
+  if (!isRealFileItem(file) || file.id <= 0) return;
+  folderFocusHistory.delete(displayedFolderFocusKey);
+  folderFocusHistory.set(displayedFolderFocusKey, file.id);
+  if (folderFocusHistory.size > 50) {
+    folderFocusHistory.delete(folderFocusHistory.keys().next().value!);
+  }
+}
+
+function restoreFolderFocus(album: any) {
+  const root = libConfig.album.selected
+    || normalizePathForCompare(libConfig.album.folderPath || '') === normalizePathForCompare(album.path);
+  const id = Number(root ? album.id : libConfig.album.folderId);
+  if (!Number.isFinite(id) || id <= 0) return;
+  displayedFolderFocusKey = JSON.stringify([libConfig._libraryId, root ? 'album' : 'folder', id]);
+  const fileId = folderFocusHistory.get(displayedFolderFocusKey);
+  if (!fileId) return;
+  // Touch on access, so the oldest unvisited scope is evicted first.
+  folderFocusHistory.delete(displayedFolderFocusKey);
+  folderFocusHistory.set(displayedFolderFocusKey, fileId);
+  if (!selectMode.value && !pendingSelectionRestore && !pendingFocusedFileId) {
+    pendingFocusedFileId = fileId;
+  }
+}
+
 function rememberFocusedFileForPresentationRefresh() {
   const fileId = Number(fileList.value[selectedItemIndex.value]?.id || 0);
   pendingFocusedFileId = fileId > 0 ? fileId : null;
@@ -1608,7 +1644,10 @@ watch([fileList, contentReady], () => {
   selectedItemIndex.value = fileList.value.length > 0
     ? Math.min(Math.max(selectedItemIndex.value, 0), fileList.value.length - 1)
     : -1;
-  if (fileList.value.length === 0) pendingFocusedFileId = null;
+  if (fileList.value.length === 0) {
+    pendingFocusedFileId = null;
+    showQuickView.value = false;
+  }
   if (pendingSelectionRestore) {
     void restoreSelectionAfterFileListRefresh();
   } else if (pendingFocusedFileId && fileList.value.length > 0) {
@@ -1641,6 +1680,7 @@ function clearContentRows() {
 }
 
 function createViewBackup() {
+  rememberFolderFocus();
   return {
     fileList: [...fileList.value],
     groupedModeActive: groupedModeActive.value,
@@ -4232,6 +4272,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  rememberFolderFocus();
   fileImportDisposed = true;
   selectionAccessRequest++;
   if (selectionAccessTimer) clearTimeout(selectionAccessTimer);
@@ -6929,6 +6970,8 @@ watch(
   }),
   (nextView, previousView) => {
     if (previousView !== undefined && nextView !== previousView) {
+      rememberFolderFocus();
+      displayedFolderFocusKey = null;
       pendingScopeSelectionChange = true;
       pendingFocusedFileId = null;
       pendingTagRemovalAnchor = null;
@@ -8628,7 +8671,9 @@ async function getUnifiedSearchFileList(searchText: string, requestId: number, s
 
 let contentUpdateSeq = 0;
 
-async function updateContent(force = false, preserveMultiSelection = selectMode.value) {
+async function updateContent(force = false, preserveMultiSelection = selectMode.value, preserveQuickView = false) {
+  rememberFolderFocus();
+  displayedFolderFocusKey = null;
   pendingScopeSelectionChange = false;
   const updateSeq = ++contentUpdateSeq;
   const newIndex = config.main.sidebarIndex;
@@ -8653,7 +8698,7 @@ async function updateContent(force = false, preserveMultiSelection = selectMode.
 
   // Reset temp view mode on any content update
   tempViewMode.value = 'none';
-  showQuickView.value = false;
+  if (!preserveQuickView) showQuickView.value = false;
   isSlideShow.value = false;
   stopSlideShow();
 
@@ -8806,6 +8851,7 @@ async function updateContent(force = false, preserveMultiSelection = selectMode.
         if(album) {
           album.is_accessible = await checkAlbumAccessibility(album.id);
           if (requestId !== currentContentRequestId) return;
+          restoreFolderFocus(album);
           if(libConfig.album.selected) {     
             // album is selected, show all files including subfolders
             contentTitle.value = album.name;
@@ -9998,7 +10044,7 @@ async function executeFileDeletion(plan: NonNullable<typeof fileDeletePlan.value
           }
           for (const file of updatedFiles) clearCachedThumbnailDataUrl(file.id, config.settings.thumbnailSize);
           fileInfoRevision.value++;
-          const refresh = updateContent(true);
+          const refresh = updateContent(true, selectMode.value, showQuickView.value);
           retryRequest = currentContentRequestId;
           await refresh;
         }
