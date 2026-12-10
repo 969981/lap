@@ -48,6 +48,7 @@
     "database_corrupted_hint": "Please try switching to another library."
   },
   "album": {
+    "folder_unscanned": "Not scanned yet. Open this folder to scan it.",
     "relink": {
       "title": "Relink Album",
       "action": "Relink",
@@ -93,6 +94,8 @@
       "description": "Reconnect the storage device or check the folder location."
     },
     "edit": {
+      "scan_immediately": "Scan immediately after adding",
+      "scan_immediately_hint": "When checked, all files are scanned immediately after adding the album. Otherwise, opening a folder scans only that folder. You can also scan the entire album later.",
       "title_add": "New album",
       "title": "Edit album",
       "folder": "Folder",
@@ -103,18 +106,20 @@
       "images": "Images",
       "videos": "Videos",
       "section_general": "General",
+      "last_full_scan": "Last full scan",
+      "not_fully_scanned": "Not fully scanned yet",
+      "stats_unavailable": "Statistics unavailable",
       "section_scan": "Scan Status",
-      "scanned_files": "Scanned",
       "indexed_files": "Indexed",
       "skipped_files": "Skipped",
       "skipped_files_hint": "Unsupported files, such as text files, PDF documents, and archives.",
-      "merged_files": "Paired files",
-      "merged_files_hint": "Companion files for RAW pairs and Live Photos, shown with the main photo.",
       "failed_files": "Failed",
       "pending_files": "Pending",
       "files_to_scan": "To scan",
       "scanning": "Scanning",
-      "scanning_files": "{current}/{total} files ({size})",
+      "items_count": "{count} items ({size})",
+      "items_count_without_size": "{count} items",
+      "items_counting": "Counting items...",
       "files_count": "{count} files ({size})",
       "files_count_without_size": "{count} files",
       "section_scan_preview": "Scan preview",
@@ -257,6 +262,11 @@
     "cloud_only_pending": "Available online only — information incomplete",
     "original_unavailable": "Original file is unavailable",
     "requires_original": "Requires the original file. Reconnect the storage device to use this action."
+  },
+  "file_transfer": {
+    "moving": "Moving items",
+    "copying": "Copying items",
+    "progress": "{processed} / {total} items"
   },
   "import_files": {
     "title": "Import Files",
@@ -942,8 +952,7 @@
       "title": "Delete {count} file permanently? | Delete {count} files permanently?",
       "confirm": "Delete {count} file | Delete {count} files",
       "irreversible": "This can’t be undone.",
-      "mixed_hint": "Applies to RAW pairs only. Other selected items are always deleted in full.",
-      "trash_unavailable": "These files couldn’t be moved to trash. Trash may be unavailable on this drive."
+      "mixed_hint": "Applies to RAW pairs only. Other selected items are always deleted in full."
     },
     "raw_pair_delete": {
       "scope": "RAW pair files to delete",
@@ -961,7 +970,7 @@
       "folder_content": "The folder '{folder}' will be trashed.",
       "ok": "Trash",
       "file_success": "The file '{file}' has been trashed.",
-      "files_success": "{count} selected items have been trashed.",
+      "files_success": "{count} files have been trashed.",
       "folder_success": "The folder '{folder}' has been trashed.",
       "files_error": "Failed to move selected items to trash.",
       "folder_error": "Failed to move the folder to trash."
@@ -972,17 +981,15 @@
       "removable_files_content": "All {count} removable items will be permanently deleted.",
       "folder_content": "The folder '{folder}' will be permanently deleted.",
       "file_success": "The file '{file}' has been permanently deleted.",
-      "files_success": "{count} selected items have been permanently deleted.",
+      "files_success": "{count} files have been permanently deleted.",
       "folder_success": "The folder '{folder}' has been permanently deleted.",
       "files_error": "Failed to permanently delete selected items.",
       "folder_error": "Failed to permanently delete the folder."
     },
     "trash_failed": {
+      "hint": "Use {shortcut} to delete permanently as a separate action.",
       "title": "Trash failed",
-      "file_content": "The file '{file}' could not be moved to trash.\n\nDo you want to permanently delete it instead?",
-      "files_content": "{count} selected items could not be moved to trash.\n\nDo you want to permanently delete them instead?",
-      "folder_partial_warning": "The previous attempt may have moved some contents to trash.",
-      "ok": "Delete permanently"
+      "folder_partial_warning": "The previous attempt may have moved some contents to trash."
     },
     "open_external_many": {
       "title": "Open {count} files in an external app?",
@@ -1305,7 +1312,9 @@
       "unpin": "Unpin toolbar",
       "close": "Close",
       "sync_viewport_on": "Link zoom and pan",
-      "sync_viewport_off": "Unlink zoom and pan"
+      "sync_viewport_off": "Unlink zoom and pan",
+      "show_histograms": "Show histograms",
+      "hide_histograms": "Hide histograms"
     }
   },
   "video": {
