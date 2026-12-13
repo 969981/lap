@@ -451,10 +451,64 @@ impl Album {
         Self::path_is_excluded(Path::new(&self.path), &self.excluded_folders, path)
     }
 
+    fn normalize_excluded_folder(raw: &str) -> Result<String, String> {
+        if raw.is_empty() || raw.contains('\\') || raw.contains('\0')
+            || raw.starts_with('/') || raw.ends_with('/') {
+            return Err("Excluded folders must be relative folder paths".into());
+        }
+        let mut parts = Vec::new();
+        for segment in raw.split('/') {
+            if segment.is_empty() || segment == "." || segment == ".." {
+                return Err("Excluded folders must be relative folder paths".into());
+            }
+            let mut components = Path::new(segment).components();
+            if !matches!(components.next(), Some(std::path::Component::Normal(_)))
+                || components.next().is_some()
+            {
+                return Err("Excluded folders must be relative folder paths".into());
+            }
+            parts.push(segment);
+        }
+        Ok(parts.join("/"))
+    }
+
+    fn normalize_excluded_folders(excluded_folders: &[String]) -> Result<Vec<String>, String> {
+        let mut normalized = excluded_folders
+            .iter()
+            .map(|raw| Self::normalize_excluded_folder(raw))
+            .collect::<Result<Vec<_>, _>>()?;
+        normalized.sort();
+        normalized.dedup();
+        // Drop nested paths already covered by an excluded ancestor.
+        let mut pruned: Vec<String> = Vec::with_capacity(normalized.len());
+        for path in normalized {
+            if !pruned.iter().any(|ancestor| {
+                path.strip_prefix(ancestor.as_str()).is_some_and(|rest| rest.starts_with('/'))
+            }) {
+                pruned.push(path);
+            }
+        }
+        Ok(pruned)
+    }
+
     pub(crate) fn path_is_excluded(root: &Path, excluded_folders: &[String], path: &Path) -> bool {
         let Ok(relative) = path.strip_prefix(root) else { return false; };
-        relative.components().next().is_some_and(|component| {
-            excluded_folders.iter().any(|folder| component.as_os_str() == folder.as_str())
+        if relative.as_os_str().is_empty() {
+            return false;
+        }
+        excluded_folders.iter().any(|excluded| {
+            let mut rel = relative.components();
+            let mut exc = excluded.split('/').filter(|segment| !segment.is_empty());
+            let Some(first) = exc.next() else { return false; };
+            if rel.next().is_none_or(|component| component.as_os_str() != first) {
+                return false;
+            }
+            for segment in exc {
+                if rel.next().is_none_or(|component| component.as_os_str() != segment) {
+                    return false;
+                }
+            }
+            true
         })
     }
 
@@ -463,14 +517,9 @@ impl Album {
         if !(1..=7).contains(&file_types) || !matches!(small_image_filter, 0 | 160 | 320 | 640) {
             return Err("Invalid album filters".into());
         }
-        // Only one normal path component is allowed; never accept a relative traversal or glob.
-        if excluded_folders.iter().any(|name| name.is_empty() || name == "." || name == ".."
-            || name.contains('/') || name.contains('\\') || name.contains('\0')
-            || !matches!(Path::new(name).components().next(), Some(std::path::Component::Normal(_)))) {
-            return Err("Excluded folders must be first-level subfolder names".into());
-        }
+        let normalized = Self::normalize_excluded_folders(excluded_folders)?;
         let mut conn = open_conn()?;
-        Self::edit_on(&mut conn, id, name, description, file_types, small_image_filter, excluded_folders)
+        Self::edit_on(&mut conn, id, name, description, file_types, small_image_filter, &normalized)
     }
 
     fn edit_on(conn: &mut Connection, id: i64, name: &str, description: &str, file_types: i64,
@@ -3746,24 +3795,24 @@ impl AFile {
         let result = tx.execute(
             "UPDATE afiles SET
                 name = ?1, name_pinyin = ?2, size = ?3, file_type = ?4, format_label = ?5, created_at = ?6, modified_at = ?7, inode = ?8,
-                taken_date = CASE WHEN ?47 THEN taken_date ELSE ?9 END,
+                taken_date = CASE WHEN ?47 OR (COALESCE((SELECT dirty FROM axmp_imports WHERE file_id=?46), 0) & 512) != 0 THEN taken_date ELSE ?9 END,
                 width = ?10, height = ?11, duration = ?12, icc_profile = ?13, color_space = ?14, bit_depth = ?15,
                 rating = ?16,
                 e_make = ?17, e_model = ?18, e_lens_make = ?19, e_lens_model = ?20,
-                e_date_time = CASE WHEN ?47 THEN e_date_time ELSE ?21 END,
+                e_date_time = CASE WHEN ?47 OR (COALESCE((SELECT dirty FROM axmp_imports WHERE file_id=?46), 0) & 512) != 0 THEN e_date_time ELSE ?21 END,
                 e_exposure_bias = ?22, e_exposure_time = ?23, e_f_number = ?24, e_focal_length = ?25, e_iso_speed = ?26, e_flash = ?27, e_orientation = ?28,
                 e_title = COALESCE(e_title, NULLIF(?29, '')),
                 e_headline = COALESCE(e_headline, NULLIF(?30, '')), e_description = ?31,
                 e_artist = COALESCE(e_artist, NULLIF(?32, '')),
                 e_copyright = COALESCE(e_copyright, NULLIF(?33, '')),
                 e_software = ?34,
-                gps_latitude = CASE WHEN ?47 THEN gps_latitude ELSE ?35 END,
-                gps_longitude = CASE WHEN ?47 THEN gps_longitude ELSE ?36 END,
-                gps_altitude = CASE WHEN ?47 THEN gps_altitude ELSE ?37 END,
-                geo_name = CASE WHEN ?47 THEN geo_name ELSE ?38 END,
-                geo_admin1 = CASE WHEN ?47 THEN geo_admin1 ELSE ?39 END,
-                geo_admin2 = CASE WHEN ?47 THEN geo_admin2 ELSE ?40 END,
-                geo_cc = CASE WHEN ?47 THEN geo_cc ELSE ?41 END,
+                gps_latitude = CASE WHEN ?47 OR (COALESCE((SELECT dirty FROM axmp_imports WHERE file_id=?46), 0) & 1024) != 0 THEN gps_latitude ELSE ?35 END,
+                gps_longitude = CASE WHEN ?47 OR (COALESCE((SELECT dirty FROM axmp_imports WHERE file_id=?46), 0) & 1024) != 0 THEN gps_longitude ELSE ?36 END,
+                gps_altitude = CASE WHEN ?47 OR (COALESCE((SELECT dirty FROM axmp_imports WHERE file_id=?46), 0) & 1024) != 0 THEN gps_altitude ELSE ?37 END,
+                geo_name = CASE WHEN ?47 OR (COALESCE((SELECT dirty FROM axmp_imports WHERE file_id=?46), 0) & 1024) != 0 THEN geo_name ELSE ?38 END,
+                geo_admin1 = CASE WHEN ?47 OR (COALESCE((SELECT dirty FROM axmp_imports WHERE file_id=?46), 0) & 1024) != 0 THEN geo_admin1 ELSE ?39 END,
+                geo_admin2 = CASE WHEN ?47 OR (COALESCE((SELECT dirty FROM axmp_imports WHERE file_id=?46), 0) & 1024) != 0 THEN geo_admin2 ELSE ?40 END,
+                geo_cc = CASE WHEN ?47 OR (COALESCE((SELECT dirty FROM axmp_imports WHERE file_id=?46), 0) & 1024) != 0 THEN geo_cc ELSE ?41 END,
                 last_scan_time = ?42, content_identifier = ?43, media_subtype = ?44, motion_photo_offset = ?45, metadata_pending = 0
             WHERE id = ?46",
             params![
@@ -4635,6 +4684,11 @@ impl AFile {
             if file_type == 2
                 && let Some(id) = file.id
                 && file.e_date_time.as_deref().and_then(t_utils::metadata_wallclock_date).is_some()
+                && open_conn()?.query_row(
+                    "SELECT (COALESCE(dirty, 0) & 512) = 0 FROM axmp_imports WHERE file_id = ?1",
+                    [id],
+                    |r| r.get::<_, bool>(0),
+                ).unwrap_or(true)
                 && let Some(date) = t_video::get_video_metadata(file_path).ok().and_then(|meta| meta.e_date_time)
                 && let Some(taken) = t_utils::meta_date_to_timestamp(&date)
             {
@@ -5065,6 +5119,52 @@ impl AFile {
     }
 
     /// Return successful file metadata even if the subsequent XMP import fails.
+    fn is_transient_metadata_read_error(error: &str) -> bool {
+        let lower = error.to_ascii_lowercase();
+        lower.contains("resource temporarily unavailable")
+            || lower.contains("stale")
+            || lower.contains("busy")
+            || lower.contains("used by another process")
+            || lower.contains("no such file")
+            || lower.contains("cannot find the file")
+            || lower.contains("unexpected end of file")
+            || lower.contains("failed to fill whole buffer")
+    }
+
+    fn extract_with_stability<T>(
+        mut version_fn: impl FnMut() -> String,
+        mut extract_fn: impl FnMut() -> Result<T, String>,
+        retry_delay: Duration,
+    ) -> Result<T, String> {
+        const MAX_ATTEMPTS: usize = 3;
+        for attempt in 0..MAX_ATTEMPTS {
+            let version = version_fn();
+            let extracted = extract_fn();
+            let current = version_fn();
+            if current == version {
+                match extracted {
+                    Ok(value) => return Ok(value),
+                    Err(err)
+                        if attempt + 1 < MAX_ATTEMPTS
+                            && Self::is_transient_metadata_read_error(&err) =>
+                    {
+                        std::thread::sleep(retry_delay.saturating_mul(attempt as u32 + 1));
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            if attempt + 1 == MAX_ATTEMPTS {
+                return Err(match extracted {
+                    Err(err) => err,
+                    Ok(_) => "Source changed during metadata extraction".into(),
+                });
+            }
+            std::thread::sleep(retry_delay.saturating_mul(attempt as u32 + 1));
+        }
+        unreachable!()
+    }
+
     pub fn update_file_info_with_xmp_error(
         file_id: i64,
         file_path: &str,
@@ -5074,17 +5174,15 @@ impl AFile {
         // get old file info
         let old_file_info =
             Self::get_file_info(file_id)?.ok_or_else(|| "File not found".to_string())?;
+        let file_type = old_file_info.file_type.unwrap_or(0);
 
-        // Do not publish metadata extracted from a changing source.
-        let version = source_version(file_path);
-        let mut new_file_info = Self::new(
-            old_file_info.folder_id,
-            file_path,
-            old_file_info.file_type.unwrap_or(0),
+        // Retry briefly when file attributes revalidate during extraction (e.g. SMB stat caches
+        // refreshing on open/read) or an external editor finishes writing an update.
+        let mut new_file_info = Self::extract_with_stability(
+            || source_version(file_path),
+            || Self::new(old_file_info.folder_id, file_path, file_type),
+            Duration::from_millis(120),
         )?;
-        if version != source_version(file_path) {
-            return Err("Source changed during metadata extraction".into());
-        }
         new_file_info.id = Some(file_id);
         new_file_info.is_favorite = old_file_info.is_favorite;
         new_file_info.rating = old_file_info.rating;
@@ -9751,28 +9849,49 @@ impl ATag {
 
     /// Delete a tag from the database. This will also remove all its associations with files.
     pub fn delete(tag_id: i64) -> Result<usize, String> {
-        let mut conn = open_conn()?;
-        let tx = conn.transaction().map_err(|e| e.to_string())?;
-        if !tx.query_row("SELECT EXISTS(SELECT 1 FROM atags WHERE id=?1)", [tag_id], |row| row.get::<_, bool>(0))
-            .map_err(|e| e.to_string())?
-        {
+        Self::delete_batch(&[tag_id])
+    }
+
+    /// Delete multiple tags and their subtrees in a single transaction.
+    pub fn delete_batch(tag_ids: &[i64]) -> Result<usize, String> {
+        if tag_ids.is_empty() {
             return Ok(0);
         }
-        crate::t_tags::remember_deleted_subtree(&tx, tag_id)?;
-        let file_ids = {
-            let mut stmt = tx
-                .prepare(&format!("{} SELECT DISTINCT ft.file_id FROM afile_tags ft JOIN descendants d ON d.id=ft.tag_id", crate::t_tags::DESCENDANTS))
-                .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map(params![tag_id], |row| row.get::<_, i64>(0))
-                .map_err(|e| e.to_string())?;
-            rows.collect::<Result<Vec<_>, _>>()
+        let mut conn = open_conn()?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let mut file_ids = std::collections::HashSet::new();
+        let mut deleted = 0usize;
+        for &tag_id in tag_ids {
+            if !tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM atags WHERE id=?1)",
+                    [tag_id],
+                    |row| row.get::<_, bool>(0),
+                )
                 .map_err(|e| e.to_string())?
-        };
-        let result = tx
-            .execute("DELETE FROM atags WHERE id = ?1", params![tag_id])
-            .map_err(|e| e.to_string())?;
-        if result > 0 {
+            {
+                continue;
+            }
+            crate::t_tags::remember_deleted_subtree(&tx, tag_id)?;
+            {
+                let mut stmt = tx
+                    .prepare(&format!(
+                        "{} SELECT DISTINCT ft.file_id FROM afile_tags ft JOIN descendants d ON d.id=ft.tag_id",
+                        crate::t_tags::DESCENDANTS
+                    ))
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![tag_id], |row| row.get::<_, i64>(0))
+                    .map_err(|e| e.to_string())?;
+                for row in rows {
+                    file_ids.insert(row.map_err(|e| e.to_string())?);
+                }
+            }
+            deleted += tx
+                .execute("DELETE FROM atags WHERE id = ?1", params![tag_id])
+                .map_err(|e| e.to_string())?;
+        }
+        if deleted > 0 && !file_ids.is_empty() {
             let mut stmt = tx
                 .prepare_cached(
                     "UPDATE afiles
@@ -9787,7 +9906,7 @@ impl ATag {
             }
         }
         tx.commit().map_err(|e| e.to_string())?;
-        Ok(result)
+        Ok(deleted)
     }
 
     /// Rename the node and protect all descendant paths from automatic import.
@@ -11976,13 +12095,32 @@ mod album_filter_tests {
     }
 
     #[test]
-    fn excluded_paths_match_only_the_first_relative_component() {
-        let excluded = vec!["Exports".to_string(), "客户".to_string()];
-        for path in ["/photos/Exports", "/photos/Exports/nested", "/photos/客户/子目录"] {
-            assert!(Album::path_is_excluded(Path::new("/photos"), &excluded, Path::new(path)));
+    fn excluded_paths_match_exact_relative_folder_subtrees() {
+        let excluded = vec![
+            "Exports".to_string(),
+            "客户".to_string(),
+            "Trip/2024/RAW".to_string(),
+        ];
+        for path in [
+            "/photos/Exports",
+            "/photos/Exports/nested",
+            "/photos/客户/子目录",
+            "/photos/Trip/2024/RAW",
+            "/photos/Trip/2024/RAW/sub/img.cr3",
+        ] {
+            assert!(Album::path_is_excluded(Path::new("/photos"), &excluded, Path::new(path)), "{path}");
         }
-        for path in ["/photos", "/photos/Exports-old", "/photos/Other/Exports", "/other/Exports"] {
-            assert!(!Album::path_is_excluded(Path::new("/photos"), &excluded, Path::new(path)));
+        for path in [
+            "/photos",
+            "/photos/Exports-old",
+            "/photos/Other/Exports",
+            "/other/Exports",
+            "/photos/Trip",
+            "/photos/Trip/2024",
+            "/photos/Trip/2024/RAW-2",
+            "/photos/Other/Trip/2024/RAW",
+        ] {
+            assert!(!Album::path_is_excluded(Path::new("/photos"), &excluded, Path::new(path)), "{path}");
         }
     }
 
@@ -12074,9 +12212,39 @@ mod album_filter_tests {
         assert!(Album::edit(1,"name","",0,0,&[]).is_err());
         assert!(Album::edit(1,"name","",8,0,&[]).is_err());
         assert!(Album::edit(1,"name","",7,200,&[]).is_err());
-        for path in ["", ".", "..", "../sibling", "parent/child", "parent\\child", "/absolute"] {
-            assert!(Album::edit(1,"name","",7,0,&[path.into()]).is_err());
+        for path in ["", ".", "..", "../sibling", "a/../b", "a/./b", "a//b", "trailing/", "parent\\child", "/absolute"] {
+            assert!(Album::edit(1,"name","",7,0,&[path.into()]).is_err(), "{path}");
         }
+        let normalized = Album::normalize_excluded_folders(&[
+            "Trip/2024/RAW".into(),
+            "Trip".into(),
+            "Exports".into(),
+            "Exports".into(),
+        ]).unwrap();
+        assert_eq!(normalized, vec!["Exports", "Trip"]);
+        assert_eq!(
+            Album::normalize_excluded_folders(&["Trip/2024/RAW".into(), "Trip/2024-old".into()]).unwrap(),
+            vec!["Trip/2024-old", "Trip/2024/RAW"]
+        );
+    }
+
+    #[test]
+    fn album_filters_exclude_nested_relative_folders_in_sql_queries() {
+        let mut conn = fixture();
+        conn.execute_batch(
+            "INSERT INTO afolders VALUES (90, 1, '/photos/Trip/2024/RAW'), (91, 1, '/photos/Trip/2024/RAW/Day1'), (92, 1, '/photos/Trip/2024/JPEG');
+             INSERT INTO afiles (id, folder_id, file_type, width, height, live_photo_video_id) VALUES
+               (901, 90, 3, 1000, 1000, NULL),
+               (902, 91, 3, 1000, 1000, NULL),
+               (903, 92, 1, 1000, 1000, NULL);"
+        ).unwrap();
+        let before = visible(&conn);
+        assert!(before.contains(&901) && before.contains(&902) && before.contains(&903));
+        Album::edit_on(&mut conn, 1, "Album", "Description", 7, 0, &["Trip/2024/RAW".into()]).unwrap();
+        let after = visible(&conn);
+        assert!(!after.contains(&901));
+        assert!(!after.contains(&902));
+        assert!(after.contains(&903));
     }
 }
 
@@ -12784,6 +12952,55 @@ mod file_refresh_policy_tests {
             .unwrap()
             .at = std::time::Instant::now() - Duration::from_secs(31);
         assert_eq!(recent_refresh_failure(&key, "v2"), None);
+    }
+
+    #[test]
+    fn stable_metadata_extraction_retries_after_stat_revalidation_and_transient_reads() {
+        // First read sees stale pre-open version (SMB stat cache), second read stabilizes.
+        let mut versions = ["v1", "v2", "v2", "v2"].into_iter();
+        let mut attempts = 0usize;
+        let value = AFile::extract_with_stability(
+            || versions.next().unwrap_or("v2").to_string(),
+            || {
+                attempts += 1;
+                Ok(attempts)
+            },
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(value, 2);
+        assert_eq!(attempts, 2);
+
+        // Transient mid-replace IO error retries and succeeds on next attempt.
+        let mut attempts = 0usize;
+        let value = AFile::extract_with_stability(
+            || "v1".to_string(),
+            || {
+                attempts += 1;
+                if attempts == 1 {
+                    Err("Resource temporarily unavailable".into())
+                } else {
+                    Ok("recovered")
+                }
+            },
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(value, "recovered");
+        assert_eq!(attempts, 2);
+
+        // Continuously changing source still fails after max attempts.
+        let mut seq = 0usize;
+        let err = AFile::extract_with_stability(
+            || {
+                seq += 1;
+                format!("v{seq}")
+            },
+            || Ok(()),
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        assert_eq!(err, "Source changed during metadata extraction");
     }
 }
 
@@ -13526,6 +13743,60 @@ mod capture_date_tests {
         assert_eq!(refreshed.file.comments.as_deref(), Some("Keep this comment"));
         for table in ["afile_tags", "acollections_files"] {
             assert_eq!(conn.query_row(&format!("SELECT COUNT(*) FROM {table} WHERE file_id=?1"), [id], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        }
+    }
+
+    #[test]
+    fn edited_capture_date_and_gps_survive_xmp_save_and_explicit_refresh() {
+        struct RestoreImport(bool);
+        impl Drop for RestoreImport {
+            fn drop(&mut self) {
+                crate::metadata::xmp::set_xmp_import_enabled(self.0);
+            }
+        }
+        let _restore = RestoreImport(crate::metadata::xmp::is_xmp_import_enabled());
+
+        for (import_enabled, exif_date) in [(true, None), (false, None), (false, Some("2020:01:02 03:04:05"))] {
+            crate::metadata::xmp::set_xmp_import_enabled(import_enabled);
+            let photo = Photo::new(None, exif_date, None);
+            TEST_DB_PATH.with(|path| path.replace(Some(photo.dir.join("catalog.db").to_str().unwrap().to_owned())));
+            create_db_internal().unwrap();
+            let conn = open_conn().unwrap();
+            conn.execute("INSERT INTO albums(id,name,path) VALUES(910628,'fixture',?1)", [photo.dir.to_str().unwrap()]).unwrap();
+            let folder = AFolder::add_to_db(910628, photo.dir.to_str().unwrap()).unwrap();
+            let file = AFile::new(folder.id.unwrap(), photo.path.to_str().unwrap(), 1).unwrap();
+            file.insert().unwrap();
+            let id = AFile::fetch(folder.id.unwrap(), photo.path.to_str().unwrap()).unwrap().unwrap().id.unwrap();
+
+            let edited = "2026:12:11 23:34:07";
+            let edited_ts = t_utils::meta_date_to_timestamp(edited).unwrap();
+            conn.execute(
+                "UPDATE afiles SET e_date_time=?1, taken_date=?2, gps_latitude=35.6762, gps_longitude=139.6503 WHERE id=?3",
+                params![edited, edited_ts, id],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO axmp_imports(file_id, dirty) VALUES(?1, ?2)
+                 ON CONFLICT(file_id) DO UPDATE SET dirty = dirty | excluded.dirty",
+                params![id, crate::metadata::schema::CAPTURE_DATE_BIT | crate::metadata::schema::GPS_BIT],
+            ).unwrap();
+
+            assert_eq!(crate::metadata::xmp::save_batch(&conn, &[id]).saved_ids, vec![id]);
+
+            let refreshed = AFile::refresh_metadata(id, true).unwrap();
+            assert_eq!(
+                refreshed.file.e_date_time.as_deref(),
+                Some(edited),
+                "import_enabled={import_enabled}: e_date_time lost after save + refresh"
+            );
+            assert_eq!(
+                refreshed.file.taken_date,
+                Some(edited_ts),
+                "import_enabled={import_enabled}: taken_date lost after save + refresh"
+            );
+            assert!(
+                (refreshed.file.gps_latitude.unwrap() - 35.6762).abs() < 1e-4,
+                "import_enabled={import_enabled}: gps_latitude lost after save + refresh"
+            );
         }
     }
 }

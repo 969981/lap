@@ -843,7 +843,7 @@
       :busy="isChangingDbStorage"
       :confirm-disabled="isChangingThumbnailCache"
       :cancel-disabled="isChangingDbStorage"
-      :confirm-text="isChangingDbStorage ? $t('tooltip.loading') : $t('settings.database.start_move')"
+      :confirm-text="isChangingDbStorage ? $t('tooltip.loading') : stripTrailingEllipsis($t('settings.database.change_location'))"
       @selected="pendingDbStorageDir = $event"
       @confirm="moveDbStorage"
       @cancel="showChangeDbStorageDialog = false"
@@ -905,7 +905,7 @@ import {
   cancelMultilingualImageSearchModelDownload,
   listenImageSearchModelDownloadProgress,
 } from '@/common/api';
-import { formatFileSize, isLinux, isMac, SCALE_VALUES } from '@/common/utils';
+import { formatFileSize, isLinux, isMac, SCALE_VALUES, stripTrailingEllipsis } from '@/common/utils';
 import { useAppearance } from '@/composables/useAppearance';
 import { BUILTIN_THEMES, findTheme, readBuiltinThemeColors, sanitizeThemeOverrides, themeLabel, type ThemeAppearance, type ThemeColors } from '@/common/themes';
 import { getShortcutLabels, ShortcutActionId, ShortcutPlatform } from '@/common/shortcuts';
@@ -1502,6 +1502,7 @@ const shortcutDisplaySections: Array<{ key: string; items: ShortcutDisplayItem[]
       { actionId: 'file.copyPath', labelKey: 'copy_file_path' },
       { actionId: 'file.paste', labelKey: 'paste_file' },
       { actionId: 'file.reveal', labelKey: 'reveal_in_file_manager' },
+      { actionId: 'file.refreshInfo', labelKey: 'refresh_file_info' },
       { actionId: 'file.trash', labelKey: 'move_to_trash' },
       { actionId: 'file.deletePermanently', labelKey: 'delete_permanently' },
     ],
