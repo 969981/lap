@@ -111,7 +111,7 @@ const assert = require("node:assert/strict");
     if (process.env.LAP_DEMO_LINKS_ONLY) return;
     await shot("native-source");
     console.log("PASS: actual Home/Grid/FileInfo and loaded sample thumbnails");
-    const rail = page.locator('.demo-workspace .fixed.top-14 [role="button"]');
+    const rail = page.locator('.demo-workspace .fixed[data-tauri-drag-region] [data-demo-tooltip]');
     const chooseSection = async (index) => {
       const current = await page.evaluate(() => ({
         index: window.__lapDemoUI.config.main.sidebarIndex,
@@ -229,10 +229,10 @@ const assert = require("node:assert/strict");
     assert.equal(await tabs.count(), 9);
     const expected = [
       "LANGUAGE & REGION",
-      "GRID",
+      "THUMBNAILS",
       "NAVIGATION",
       "PAIRED FILES",
-      "IMPORT METADATA",
+      "XMP SIDECARS",
       "PHOTO SEARCH",
       "THUMBNAIL CACHE",
       "GLOBAL",
@@ -255,14 +255,6 @@ const assert = require("node:assert/strict");
       () => document.documentElement.dataset.theme === "light",
     );
     await mode.selectOption("1");
-    await tabs.nth(1).click();
-    const placement = () =>
-      page
-        .locator(".demo-window.settings")
-        .getByText("Filmstrip placement", { exact: true })
-        .locator("../..")
-        .locator("select");
-    await placement().selectOption("1");
     await page
       .getByRole("button", { name: "Close dialog", exact: true })
       .click();
@@ -272,7 +264,8 @@ const assert = require("node:assert/strict");
     await chooseSection(0);
     await comp("Library").getByText("All items", { exact: true }).click();
     await waitCount(20);
-    await page.getByRole("button", { name: "Filmstrip", exact: true }).click();
+    const filmstrip = page.getByRole("button", { name: "Filmstrip", exact: true });
+    await filmstrip.click();
     const previewReady = () =>
       page.waitForFunction(() =>
         [
@@ -281,19 +274,15 @@ const assert = require("node:assert/strict");
       );
     await previewReady();
     await shot("filmstrip-native");
-    for (const position of ["0", "2", "3", "1"]) {
-      await rail.last().click();
-      await tabs.nth(1).click();
-      await placement().selectOption(position);
-      await page
-        .getByRole("button", { name: "Close dialog", exact: true })
-        .click();
+    for (const [position, label] of [[0, "Top"], [2, "Left"], [3, "Right"], [1, "Bottom"]]) {
+      await filmstrip.click();
+      await page.getByRole("button", { name: label, exact: true }).click();
       await previewReady();
       assert.equal(
         await page.evaluate(
           () => window.__lapDemoUI.config.settings.grid.previewPosition,
         ),
-        Number(position),
+        position,
       );
     }
     await page
@@ -329,6 +318,18 @@ const assert = require("node:assert/strict");
     await selection
       .getByRole("button", { name: "Select all", exact: true })
       .click();
+    for (const [name, label] of [
+      ["Compare...", "imageviewer"],
+      ["Create collage...", "montage"],
+      ["Compare...", "imageviewer"],
+    ]) {
+      await selection.getByRole("button", { name, exact: true }).click();
+      const dialog = page.getByRole("dialog", { name: label, exact: true });
+      await dialog.waitFor();
+      await dialog.locator("img").first().waitFor({ state: "attached" });
+      await dialog.getByRole("button", { name: "Close dialog", exact: true }).click();
+      await dialog.waitFor({ state: "detached" });
+    }
     await selection.getByRole("button", { name: /^Favorite/ }).click();
     await page.waitForFunction(() =>
       window.__lapDemoBackend.state.photos.every((p) => p.favorite),
@@ -356,6 +357,12 @@ const assert = require("node:assert/strict");
     await selection
       .getByRole("button", { name: "Close", exact: true })
       .click();
+    await page.locator("[data-thumbnail-container]").first().click({ button: "right" });
+    await page.getByText("Edit...", { exact: true }).last().click();
+    const editor = page.getByRole("dialog", { name: "imageeditor", exact: true });
+    await editor.locator("img").first().waitFor({ state: "attached" });
+    await editor.getByRole("button", { name: "Close dialog", exact: true }).click();
+    await editor.waitFor({ state: "detached" });
     console.log("PASS: native multi-select actions, batch edits and dialogs");
     await page
       .getByRole("button", { name: "Duplicates", exact: true })
@@ -372,7 +379,7 @@ const assert = require("node:assert/strict");
     );
     await shot("dedup-native");
     await dedup
-      .getByRole("button", { name: "Similar Images", exact: true })
+      .getByRole("tab", { name: "Similar Images", exact: true })
       .click();
     await dedup
       .getByRole("button", { name: "Analyze similar images", exact: true })
@@ -380,7 +387,7 @@ const assert = require("node:assert/strict");
     await dedup.getByText("Similar Sets", { exact: true }).waitFor();
     await shot("similar-native");
     await dedup
-      .getByRole("button", { name: "Duplicates", exact: true })
+      .getByRole("tab", { name: "Duplicates", exact: true })
       .click();
     const keep = dedup.getByRole("button", { name: "Keep", exact: true }).last();
     await keep.locator("../..").hover();
@@ -408,7 +415,8 @@ const assert = require("node:assert/strict");
     if (!(await info.isVisible()))
       await page.getByRole("button", { name: "Info", exact: true }).click();
     await info.waitFor();
-    await info.getByRole("button", { name: "Edit metadata", exact: true }).click();
+    await page.locator("[data-thumbnail-container]").first().click();
+    await page.keyboard.press("m");
     await page.locator("#metadata-e_title").fill("Edited demo title");
     await page.getByRole("button", { name: "Save", exact: true }).click();
     await info.getByText("Edited demo title", { exact: true }).waitFor();
