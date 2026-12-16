@@ -312,6 +312,7 @@ import EditMetadataDialog from "@/components/EditMetadataDialog.vue";
 import { isOriginalStorageUnavailable, isOriginalUnavailable, setAlbumAccessibility, resetFileAccessibility } from '@/common/availability';
 import { ref, shallowRef, watch, computed, nextTick, onMounted, onUnmounted, reactive } from 'vue';
 import { getCurrentWebviewWindow, WebviewWindow } from '@tauri-apps/api/webviewWindow';
+import { setWindowsFullscreen } from '@/common/previewWindow';
 import { ask, open as openDialog } from '@tauri-apps/plugin-dialog';
 import { emit, listen } from '@tauri-apps/api/event';
 import { useI18n } from 'vue-i18n';
@@ -431,7 +432,7 @@ const ratingSync = createMetadataSyncTracker('rating');
 const favoriteSync = createMetadataSyncTracker('is_favorite');
 const paneViewerRefs = new Map<Pane, any>();
 const isFullScreen = ref(false);
-const wasMaximizedBeforeFullScreen = ref(false);
+let fullscreenTransition = Promise.resolve();
 const isZoomFit = ref(true);
 const rightIsZoomFit = ref(true);
 const splitCount = ref<1 | 2 | 4>(1);
@@ -1500,34 +1501,13 @@ watch(() => isFullScreen.value, async (newFullScreen) => {
   config.imageViewer.isFullScreen = newFullScreen;
 
   if(isWin) {
-    const pauseWindowTransition = () => new Promise(resolve => setTimeout(resolve, 80));
-
-    if (newFullScreen) {
-      wasMaximizedBeforeFullScreen.value = await appWindow.isMaximized();
-      await appWindow.setResizable(true);
-
-      if (wasMaximizedBeforeFullScreen.value) {
-        await appWindow.unmaximize();
-        await pauseWindowTransition();
+    fullscreenTransition = fullscreenTransition.then(async () => {
+      if (newFullScreen) await appWindow.setResizable(true);
+      if (newFullScreen !== await appWindow.isFullscreen()) {
+        await setWindowsFullscreen(appWindow, newFullScreen);
       }
-
-      if (!(await appWindow.isFullscreen())) {
-        await appWindow.setFullscreen(true);
-      }
-    } else {
-      if (await appWindow.isFullscreen()) {
-        await appWindow.setFullscreen(false);
-        await pauseWindowTransition();
-      }
-
-      await appWindow.setResizable(true);
-
-      if (wasMaximizedBeforeFullScreen.value) {
-        await appWindow.maximize();
-      }
-
-      wasMaximizedBeforeFullScreen.value = false;
-    }
+      if (!newFullScreen) await appWindow.setResizable(true);
+    }).catch(error => console.error('Failed to switch viewer fullscreen', error));
   } else if (isMac) {
       if (newFullScreen !== await appWindow.isFullscreen()) {
         await appWindow.setFullscreen(newFullScreen);
@@ -2257,25 +2237,27 @@ async function editActiveImage(pane: Pane) {
   const file = getFileInfoByPane(pane);
   if (!file || ![1, 3].includes(Number(file.file_type))) return;
   if (isPreviewOnlyDocument(file.file_path || '')) return;
-  if (isOriginalUnavailable(file)) {
+  const fileId = Number(file.id || 0);
+  if (fileId <= 0) return;
+  const rawMode = Number(file.file_type) === 3
+    ? getViewerRef(pane)?.getRawPreviewMode?.(fileId)
+    : undefined;
+  if (rawMode !== 'pair' && isOriginalUnavailable(file)) {
     toast.warning(t('offline.requires_original'));
     return;
   }
-  const fileId = Number(file.id || 0);
-  if (fileId <= 0) return;
-
   // Register the save-as context in the main window before the editor can save.
   emit('message-from-image-viewer', { message: 'register-image-editor-context', fileId });
   const existing = await WebviewWindow.getByLabel('imageeditor');
   if (existing) {
-    await existing.emit('update-file', { fileId });
+    await existing.emit('update-file', { fileId, rawMode });
     existing.show();
     existing.setFocus();
     return;
   }
 
   const editor = new WebviewWindow('imageeditor', {
-    url: `/image-editor?fileId=${fileId}`,
+    url: `/image-editor?fileId=${fileId}${rawMode ? `&rawMode=${rawMode}` : ''}`,
     title: 'Image Editor',
     width: 1100,
     height: 700,
