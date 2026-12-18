@@ -11,7 +11,7 @@ use crate::t_montage;
 use crate::metadata::apple_sidecar::{
     apple_aae_sidecar_paths, build_apple_sidecar_rename_plan,
     collect_original_rename_db_names, collect_replaced_file_ids_for_targets,
-    delete_apple_aae_sidecars, preflight_rename_plan, resolve_group_primary_target,
+    preflight_rename_plan, resolve_group_primary_target,
     rollback_copied_transfers, rollback_rename_changes, rollback_renamed_sidecars,
 };
 use crate::t_similar;
@@ -980,6 +980,19 @@ pub fn move_folder(
     }
     if let Some(old_album_id) = old_album_id {
         AThumb::relocate_for_thumb_keys(&moved_thumb_keys, old_album_id, new_album_id);
+        if old_album_id != new_album_id {
+            if let Ok(folders) = AFolder::get_in_album(new_album_id) {
+                let moved_root = Path::new(&new_path);
+                for folder in folders {
+                    if let Some(folder_id) = folder.id {
+                        let candidate = Path::new(&folder.path);
+                        if candidate == moved_root || candidate.starts_with(moved_root) {
+                            let _ = t_utils::reconcile_raw_pairs_in_folder(folder_id, true);
+                        }
+                    }
+                }
+            }
+        }
     }
     crate::metadata::xmp::sidecars_changed(&[PathBuf::from(folder_path), PathBuf::from(&new_path)]);
     transfer.finalize()
@@ -2086,6 +2099,10 @@ pub async fn batch_rename_files(
 /// rename a file
 #[tauri::command]
 pub fn rename_file(file_id: i64, file_path: &str, new_name: &str) -> Result<Option<String>, String> {
+    crate::t_batch_rename::validate_name(new_name)?;
+    let _rename_guard = crate::t_batch_rename::RENAME_LOCK
+        .lock()
+        .map_err(|e| e.to_string())?;
     let sidecar_rename_plan = build_apple_sidecar_rename_plan(file_id, file_path, new_name)?;
     if !preflight_rename_plan(file_path, new_name, &sidecar_rename_plan) {
         return Ok(None);
@@ -2145,6 +2162,9 @@ pub fn rename_file(file_id: i64, file_path: &str, new_name: &str) -> Result<Opti
                 return Ok(None);
             }
             xmp.commit();
+            if let Ok(Some(file_info)) = AFile::get_file_info(file_id) {
+                let _ = t_utils::reconcile_raw_pairs_in_folder(file_info.folder_id, true);
+            }
             Ok(Some(new_file_path))
         }
         None => {
@@ -2410,7 +2430,15 @@ pub fn move_file_outside_library(
 ) -> Result<String, String> {
     crate::metadata::xmp::writeback::flush_path(Path::new(file_path), group_raw_pairs)?;
     crate::metadata::files::with_transfer_cache(batch_id, |xmp_cache| {
-        move_file_outside_library_with_cache(file_id, file_path, new_folder_path, conflict_policy, group_raw_pairs, xmp_cache)
+        move_file_outside_library_with_cache(
+            file_id,
+            file_path,
+            new_folder_path,
+            conflict_policy,
+            group_raw_pairs,
+            batch_id.is_some(),
+            xmp_cache,
+        )
     })
 }
 
@@ -2420,8 +2448,14 @@ fn move_file_outside_library_with_cache(
     new_folder_path: &str,
     conflict_policy: &str,
     group_raw_pairs: bool,
+    defer_pair_updates: bool,
     xmp_cache: &mut crate::metadata::files::Cache,
 ) -> Result<String, String> {
+    let old_folder_id = if group_raw_pairs {
+        AFile::get_file_info(file_id).ok().flatten().map(|file| file.folder_id)
+    } else {
+        None
+    };
     let policy = t_utils::FileConflictPolicy::from_str(conflict_policy);
     let (primary_target, sidecar_plans) =
         resolve_group_primary_target(Some(file_id), file_path, new_folder_path, policy, group_raw_pairs, xmp_cache)?;
@@ -2451,6 +2485,17 @@ fn move_file_outside_library_with_cache(
     }
 
     xmp.commit_with_cache(xmp_cache);
+    if let Some(folder_id) = old_folder_id {
+        let _ = update_transferred_pairs(
+            xmp_cache,
+            defer_pair_updates,
+            folder_id,
+            crate::metadata::files::PairUpdate {
+                raw_pairs: true,
+                live_photo_names: HashSet::new(),
+            },
+        );
+    }
     for (_, _, transfer) in component_transfers {
         transfer.finalize()?;
     }
@@ -4001,6 +4046,7 @@ pub(crate) fn delete_file_group_with(
     }
     deleted_file_ids.push(file_id);
 
+    let mut trash_failed_file_ids = Vec::new();
     for component in &component_files {
         if let Some(path) = component.file_path.as_deref() {
             match delete(path) {
@@ -4009,16 +4055,19 @@ pub(crate) fn delete_file_group_with(
                         deleted_file_ids.push(id);
                     }
                 }
-                Err(error) => delete_errors.push(format!(
-                    "Failed to delete paired media '{}': {}",
-                    path, error
-                )),
+                Err(error) => {
+                    if !permanently {
+                        if let Some(id) = component.id {
+                            trash_failed_file_ids.push(id);
+                        }
+                    }
+                    delete_errors.push(format!(
+                        "Failed to delete paired media '{}': {}",
+                        path, error
+                    ));
+                }
             }
         }
-    }
-
-    if let Err(error) = delete_apple_aae_sidecars(file_path, permanently) {
-        delete_errors.push(format!("Failed to delete Apple sidecar: {}", error));
     }
 
     if let Err(error) = crate::metadata::files::delete_orphans(
@@ -4031,6 +4080,22 @@ pub(crate) fn delete_file_group_with(
     AFile::batch_delete(&deleted_file_ids)
         .map_err(|e| format!("Error while deleting removed files from DB: {}", e))?;
 
+    let protected_aae: Vec<PathBuf> = component_files
+        .iter()
+        .filter(|file| file.id.is_none_or(|id| !deleted_file_ids.contains(&id)))
+        .filter_map(|file| file.file_path.as_deref().map(PathBuf::from))
+        .collect();
+    let removed_aae_owners = std::iter::once(file_path).chain(
+        component_files
+            .iter()
+            .filter(|file| file.id.is_some_and(|id| deleted_file_ids.contains(&id)))
+            .filter_map(|file| file.file_path.as_deref()),
+    );
+    let aae_failed = delete_unowned_aae(removed_aae_owners, &protected_aae, permanently);
+    if aae_failed > 0 {
+        delete_errors.push(format!("Failed to delete {} Apple sidecar(s)", aae_failed));
+    }
+
     let failed_count = usize::from(!delete_errors.is_empty());
     for error in delete_errors {
         eprintln!("{}", error);
@@ -4038,7 +4103,7 @@ pub(crate) fn delete_file_group_with(
     Ok(BatchDeleteResult {
         failed_count,
         deleted_file_ids,
-        trash_failed_file_ids: Vec::new(),
+        trash_failed_file_ids,
     })
 }
 
@@ -4195,6 +4260,12 @@ fn delete_selected_file_targets(
         let primary_path = file.file_path.clone();
         owners.push((primary_id, primary_path.clone()));
         let Some(companion) = paired_file else {
+            let has_active_companion = primary.live_photo_video_id.is_some()
+                && (primary.media_subtype.as_deref() == Some("live_photo")
+                    || (group_raw_pairs && primary.media_subtype.as_deref() == Some("raw_jpeg_pair")));
+            if has_active_companion {
+                return Err("File deletion selection changed".into());
+            }
             targets.push(file);
             continue;
         };
@@ -4262,6 +4333,15 @@ fn delete_selected_file_targets(
         }
     }
     result.failed_count += delete_unowned_aae(removed, &retained, permanently);
+    if group_raw_pairs && !deleted.is_empty() {
+        let folder_ids: HashSet<i64> = deleted
+            .iter()
+            .filter_map(|id| catalog.get(id).map(|file| file.folder_id))
+            .collect();
+        for folder_id in folder_ids {
+            let _ = t_utils::reconcile_raw_pairs_in_folder(folder_id, true);
+        }
+    }
     Ok(result)
 }
 
@@ -4534,6 +4614,9 @@ fn delete_resolved_files(
                 deleted_file_ids.push(*file_id);
             } else {
                 group_failed = true;
+                if !permanently {
+                    trash_failed_file_ids.push(*file_id);
+                }
                 eprintln!("Failed to delete paired file: {}", file_path);
             }
         }
@@ -4821,6 +4904,7 @@ fn apply_capture_metadata_changes(
     }
 
     let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let file_id_set: std::collections::HashSet<i64> = file_ids.iter().copied().collect();
     let mut results = Vec::with_capacity(file_ids.len());
 
     for &id in file_ids {
@@ -4932,11 +5016,11 @@ fn apply_capture_metadata_changes(
                 ).map_err(|e| e.to_string())?;
             }
 
-            let row = tx.query_row(
+            let (row, companion_id): (CaptureMetadataItem, Option<i64>) = tx.query_row(
                 "SELECT id, e_date_time, taken_date, gps_latitude, gps_longitude, gps_altitude,
-                 geo_name, geo_admin1, geo_admin2, geo_cc FROM afiles WHERE id = ?1",
+                 geo_name, geo_admin1, geo_admin2, geo_cc, live_photo_video_id FROM afiles WHERE id = ?1",
                 [id],
-                |r| Ok(CaptureMetadataItem {
+                |r| Ok((CaptureMetadataItem {
                     id: r.get(0)?,
                     e_date_time: r.get(1)?,
                     taken_date: r.get(2)?,
@@ -4947,8 +5031,58 @@ fn apply_capture_metadata_changes(
                     geo_admin1: r.get(7)?,
                     geo_admin2: r.get(8)?,
                     geo_cc: r.get(9)?,
-                }),
+                }, r.get(10)?)),
             ).map_err(|_| format!("File {id} no longer exists"))?;
+
+            // Keep grouped RAW+JPEG / Live Photo companion row in sync with the primary
+            // without enqueuing spurious companion sidecars (e.g., .MOV.xmp).
+            if let Some(comp_id) = companion_id
+                && !file_id_set.contains(&comp_id)
+            {
+                let paused = tx
+                    .execute("UPDATE axmp_sync_control SET paused = paused + 1", [])
+                    .is_ok();
+                let mirror_res: Result<(), String> = (|| {
+                    if changes.date_mode.is_some() {
+                        tx.execute(
+                            "UPDATE afiles SET e_date_time = ?1, taken_date = ?2 WHERE id = ?3",
+                            rusqlite::params![row.e_date_time, row.taken_date, comp_id],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                    if changes.gps_mode.is_some() {
+                        tx.execute(
+                            "UPDATE afiles SET gps_latitude = ?1, gps_longitude = ?2, gps_altitude = ?3,
+                             geo_name = ?4, geo_admin1 = ?5, geo_admin2 = ?6, geo_cc = ?7 WHERE id = ?8",
+                            rusqlite::params![
+                                row.gps_latitude,
+                                row.gps_longitude,
+                                row.gps_altitude,
+                                row.geo_name,
+                                row.geo_admin1,
+                                row.geo_admin2,
+                                row.geo_cc,
+                                comp_id
+                            ],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                    if dirty_mask != 0 {
+                        tx.execute(
+                            "INSERT INTO axmp_imports(file_id, dirty) VALUES(?1, ?2)
+                             ON CONFLICT(file_id) DO UPDATE SET dirty = dirty | excluded.dirty",
+                            rusqlite::params![comp_id, dirty_mask],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                    Ok(())
+                })();
+                if paused {
+                    let _ = tx.execute("UPDATE axmp_sync_control SET paused = paused - 1", []);
+                }
+                mirror_res?;
+            }
+
             results.push(row);
         }
 

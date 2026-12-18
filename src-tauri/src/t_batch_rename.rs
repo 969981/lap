@@ -12,7 +12,7 @@ use std::{
     sync::Mutex,
 };
 
-static RENAME_LOCK: Mutex<()> = Mutex::new(());
+pub(crate) static RENAME_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -45,7 +45,7 @@ struct RenameMove {
     new_name: String,
 }
 
-fn validate_name(name: &str) -> Result<(), String> {
+pub(crate) fn validate_name(name: &str) -> Result<(), String> {
     if name.trim().is_empty()
         || name.ends_with([' ', '.'])
         || name
@@ -409,6 +409,17 @@ pub fn execute(
     )?;
     apply_moves(&moves, || AFile::batch_rename_names(&updates))?;
     xmp.commit();
+    let mut folder_ids = HashSet::new();
+    for chunk in ids.chunks(500) {
+        if let Ok(files) = AFile::get_files_by_ids(chunk) {
+            for file in files {
+                folder_ids.insert(file.folder_id);
+            }
+        }
+    }
+    for folder_id in folder_ids {
+        let _ = t_utils::reconcile_raw_pairs_in_folder(folder_id, true);
+    }
     Ok(preview)
 }
 

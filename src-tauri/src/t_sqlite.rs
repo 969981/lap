@@ -1769,24 +1769,24 @@ impl AFolder {
         let sep = std::path::MAIN_SEPARATOR.to_string().replace('\'', "''");
 
         let query = format!(
-            "SELECT a.id, a.album_id, a.name, a.path, a.created_at, a.modified_at, a.is_favorite,
+            "SELECT af.id, af.album_id, af.name, af.path, af.created_at, af.modified_at, af.is_favorite,
                 EXISTS (
                     SELECT 1 FROM afolders xf
                     WHERE COALESCE(xf.is_excluded_from_search, 0) = 1
-                    AND xf.album_id = a.album_id
+                    AND xf.album_id = af.album_id
                     AND (
-                        a.path = xf.path
-                        OR instr(a.path, xf.path || '{}') = 1
+                        af.path = xf.path
+                        OR instr(af.path, xf.path || '{}') = 1
                     )
                 ),
-                (SELECT COUNT(*) FROM afiles f
-                 WHERE f.folder_id = a.id AND f.id NOT IN (
-                    SELECT live_photo_video_id FROM afiles WHERE live_photo_video_id IS NOT NULL
-                 ))
-            FROM afolders a
-            WHERE a.is_favorite = 1
-            ORDER BY a.name",
-            sep
+                (SELECT COUNT(*) FROM afiles a
+                 WHERE a.folder_id = af.id AND {}{})
+            FROM afolders af
+            WHERE af.is_favorite = 1
+            ORDER BY af.name",
+            sep,
+            AFile::live_photo_companion_exclusion_condition(),
+            AFile::album_filter_sql("a")
         );
 
         let mut stmt = conn.prepare(query.as_str()).map_err(|e| e.to_string())?;
@@ -2886,7 +2886,7 @@ impl AFile {
 
     /// Exclude files whose folder path is the excluded folder itself or one of its children.
     /// The caller must pass the alias for the file's joined afolders row.
-    fn search_exclusion_condition(folder_alias: &str) -> String {
+    pub(crate) fn search_exclusion_condition(folder_alias: &str) -> String {
         let sep = std::path::MAIN_SEPARATOR.to_string().replace('\'', "''");
         format!(
             "(CASE
@@ -3569,6 +3569,18 @@ impl AFile {
             .or_else(|| exif_data.fields().find(|f| f.tag == CaptureField::GPSAltitude.exif()))
             .and_then(|field| {
                 Self::gps_rational_values(&field.value).and_then(|values| values.first().copied())
+            })
+            .map(|alt| {
+                let below_sea = exif_data
+                    .get_field(Tag::GPSAltitudeRef, In::PRIMARY)
+                    .or_else(|| exif_data.fields().find(|f| f.tag == Tag::GPSAltitudeRef))
+                    .and_then(|field| match &field.value {
+                        Value::Byte(v) => v.first().copied(),
+                        Value::Short(v) => v.first().map(|&n| n as u8),
+                        _ => None,
+                    })
+                    == Some(1);
+                if below_sea { -alt.abs() } else { alt }
             });
 
         (gps_lat, gps_lon, altitude)
@@ -3952,6 +3964,11 @@ impl AFile {
     pub fn delete(id: i64) -> Result<usize, String> {
         let mut conn = open_conn()?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "UPDATE afiles SET media_subtype = NULL, live_photo_video_id = NULL WHERE live_photo_video_id = ?1",
+            params![id],
+        )
+        .map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM athumbs WHERE file_id = ?1", params![id])
             .map_err(|e| e.to_string())?;
         let result = tx
@@ -4008,12 +4025,12 @@ impl AFile {
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         let mut updated = 0usize;
 
+        let has_pair_cols = crate::metadata::xmp::table_has_columns(
+            &tx,
+            "afiles",
+            &["media_subtype", "live_photo_video_id"],
+        )?;
         {
-            let has_pair_cols = crate::metadata::xmp::table_has_columns(
-                &tx,
-                "afiles",
-                &["media_subtype", "live_photo_video_id"],
-            )?;
             let mut unpair_stmt = if has_pair_cols {
                 Some(
                     tx.prepare_cached(
@@ -4054,6 +4071,31 @@ impl AFile {
                 let name = t_utils::get_file_name(path);
                 updated += update_stmt
                     .execute(params![new_folder_id, name, t_utils::natural_sort_key(&name.to_lowercase()), file_id])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+
+        if has_pair_cols {
+            // Clear any pairing whose partner is not in the destination folder.
+            let mut clear_self = tx
+                .prepare_cached(
+                    "UPDATE afiles SET media_subtype = NULL, live_photo_video_id = NULL
+                     WHERE id = ?1 AND live_photo_video_id IS NOT NULL
+                       AND NOT EXISTS (SELECT 1 FROM afiles p WHERE p.id = afiles.live_photo_video_id AND p.folder_id = ?2)",
+                )
+                .map_err(|e| e.to_string())?;
+            let mut clear_owner = tx
+                .prepare_cached(
+                    "UPDATE afiles SET media_subtype = NULL, live_photo_video_id = NULL
+                     WHERE live_photo_video_id = ?1 AND folder_id != ?2",
+                )
+                .map_err(|e| e.to_string())?;
+            for (file_id, _) in moved_files {
+                clear_self
+                    .execute(params![file_id, new_folder_id])
+                    .map_err(|e| e.to_string())?;
+                clear_owner
+                    .execute(params![file_id, new_folder_id])
                     .map_err(|e| e.to_string())?;
             }
         }
@@ -4112,7 +4154,7 @@ impl AFile {
             .to_string()
     }
 
-    fn live_photo_companion_exclusion_condition() -> String {
+    pub(crate) fn live_photo_companion_exclusion_condition() -> String {
         format!("a.id NOT IN (SELECT primary_file.live_photo_video_id FROM afiles primary_file
             WHERE primary_file.live_photo_video_id IS NOT NULL AND {})", Self::album_scan_predicate("primary_file"))
     }
@@ -4538,6 +4580,21 @@ impl AFile {
         Self::fetch_with_conn(&conn, folder_id, file_path)
     }
 
+    pub fn fetch_ids_for_target_name(folder_id: i64, file_path: &str) -> Result<Vec<i64>, String> {
+        let conn = open_conn()?;
+        let name = t_utils::get_file_name(file_path);
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let sql = "SELECT id FROM afiles WHERE folder_id = ?1 AND name = ?2 COLLATE NOCASE";
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let sql = "SELECT id FROM afiles WHERE folder_id = ?1 AND name = ?2";
+        let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![folder_id, name], |row| row.get::<_, i64>(0))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
     pub fn fetch_with_conn(
         conn: &Connection,
         folder_id: i64,
@@ -4650,7 +4707,7 @@ impl AFile {
         conditions.push(Self::album_query_predicate("a"));
     }
 
-    fn album_filter_sql(alias: &str) -> String {
+    pub(crate) fn album_filter_sql(alias: &str) -> String {
         format!(" AND {}", Self::album_query_predicate(alias))
     }
 
@@ -4789,10 +4846,18 @@ impl AFile {
                 && let Some(date) = t_video::get_video_metadata(file_path).ok().and_then(|meta| meta.e_date_time)
                 && let Some(taken) = t_utils::meta_date_to_timestamp(&date)
             {
-                open_conn()?.execute(
+                let migrate_conn = open_conn()?;
+                let paused = migrate_conn
+                    .execute("UPDATE axmp_sync_control SET paused = paused + 1", [])
+                    .is_ok();
+                let update_res = migrate_conn.execute(
                     "UPDATE afiles SET e_date_time = ?1, taken_date = ?2 WHERE id = ?3",
                     params![date, taken, id],
-                ).map_err(|e| e.to_string())?;
+                );
+                if paused {
+                    let _ = migrate_conn.execute("UPDATE axmp_sync_control SET paused = paused - 1", []);
+                }
+                update_res.map_err(|e| e.to_string())?;
                 file.e_date_time = Some(date);
                 file.taken_date = Some(taken);
             }
@@ -6170,10 +6235,11 @@ impl AFile {
             "SELECT {} AS group_date, COUNT(1)
             FROM afiles a
             JOIN afolders b ON a.folder_id = b.id
-            WHERE {} IS NOT NULL AND {} >= 86400 AND {}{} AND {}
+            WHERE {} IS NOT NULL AND ({} < 0 OR {} >= 86400) AND {}{} AND {}
             GROUP BY {}
             ORDER BY group_date {}",
             date_expr,
+            date_col,
             date_col,
             date_col,
             Self::live_photo_companion_exclusion_condition(),
@@ -6251,7 +6317,14 @@ impl AFile {
             sql_params.push(Box::new(params.added_since));
         }
 
-        if params.start_date > 0 && params.end_date > 0 {
+        if params.start_date == -1 && params.end_date == -1 {
+            // "On This Day" feature: find all photos taken on the same month and day as today
+            let now = chrono::Local::now();
+            let today_month_day = now.format("%m-%d").to_string();
+            conditions
+                .push("strftime('%m-%d', a.taken_date, 'unixepoch', 'localtime') = ?".to_string());
+            sql_params.push(Box::new(today_month_day));
+        } else if params.start_date < params.end_date {
             let date_col = match params.calendar_sort / 2 {
                 0 => "a.taken_date",
                 1 => "a.created_at",
@@ -6261,13 +6334,6 @@ impl AFile {
             conditions.push(format!("{} >= ? AND {} < ?", date_col, date_col));
             sql_params.push(Box::new(params.start_date));
             sql_params.push(Box::new(params.end_date));
-        } else if params.start_date == -1 && params.end_date == -1 {
-            // "On This Day" feature: find all photos taken on the same month and day as today
-            let now = chrono::Local::now();
-            let today_month_day = now.format("%m-%d").to_string();
-            conditions
-                .push("strftime('%m-%d', a.taken_date, 'unixepoch', 'localtime') = ?".to_string());
-            sql_params.push(Box::new(today_month_day));
         }
 
         if !params.make.is_empty() {
@@ -8331,6 +8397,8 @@ impl AFile {
 
         query.push_str(" AND ");
         query.push_str(&Self::search_exclusion_condition("b"));
+        query.push_str(" AND ");
+        query.push_str(&Self::live_photo_companion_exclusion_condition());
 
         query.push_str(&Self::album_filter_sql("a"));
 
@@ -9656,6 +9724,7 @@ impl AThumb {
 
         conditions.push("a.folder_id = ?".to_string());
         params.push(&folder_id);
+        conditions.push(AFile::live_photo_companion_exclusion_condition());
 
         if let Some(condition) = AFile::build_browser_file_type_condition(file_type) {
             conditions.push(condition);
@@ -10770,17 +10839,20 @@ impl Face {
     /// Returns: Vec<(id, file_path, width, height)>
     pub fn get_unprocessed_image_files() -> Result<Vec<(i64, String, i64, i64)>, String> {
         let conn = open_conn()?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT a.id, f.path || '/' || a.name as file_path, a.width, a.height
-                 FROM afiles a 
-                 JOIN afolders f ON a.folder_id = f.id
-                 WHERE a.file_type = 1 
-                   AND (a.has_faces IS NULL OR a.has_faces = 0)
-                   AND a.width IS NOT NULL AND a.height IS NOT NULL
-                 ORDER BY a.id",
-            )
-            .map_err(|e| e.to_string())?;
+        let query = format!(
+            "SELECT a.id, f.path || '/' || a.name as file_path, a.width, a.height
+             FROM afiles a
+             JOIN afolders f ON a.folder_id = f.id
+             WHERE a.file_type = 1
+               AND (a.has_faces IS NULL OR a.has_faces = 0)
+               AND a.width IS NOT NULL AND a.height IS NOT NULL
+               AND {} AND {}{}
+             ORDER BY a.id",
+            AFile::search_exclusion_condition("f"),
+            AFile::live_photo_companion_exclusion_condition(),
+            AFile::album_filter_sql("a"),
+        );
+        let mut stmt = conn.prepare(&query).map_err(|e| e.to_string())?;
 
         let files = stmt
             .query_map([], |row| {
@@ -10810,23 +10882,8 @@ impl Face {
     /// Get statistics for face indexing
     /// Returns (processed_count, total_faces)
     pub fn get_stats() -> Result<(usize, usize), String> {
-        let conn = open_conn()?;
-
-        // Count processed files (has_faces > 0)
-        let processed: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM afiles WHERE has_faces > 0 AND file_type = 1",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap_or(0);
-
-        // Count total faces
-        let faces: i64 = conn
-            .query_row("SELECT COUNT(*) FROM faces", [], |row| row.get(0))
-            .unwrap_or(0);
-
-        Ok((processed as usize, faces as usize))
+        let (_, processed, _, faces) = Self::get_stats_full()?;
+        Ok((processed, faces))
     }
 
     /// Get full statistics for face indexing
@@ -10906,11 +10963,9 @@ impl ACamera {
             FROM afiles a
             JOIN afolders b ON a.folder_id = b.id
             WHERE a.e_make IS NOT NULL AND a.e_model IS NOT NULL
-                AND a.id NOT IN (
-                    SELECT live_photo_video_id FROM afiles WHERE live_photo_video_id IS NOT NULL
-                ){} AND {}
+                AND {}{} AND {}
             GROUP BY UPPER(a.e_make), a.e_model
-            ORDER BY UPPER(a.e_make), a.e_model", AFile::album_filter_sql("a"), AFile::search_exclusion_condition("b"));
+            ORDER BY UPPER(a.e_make), a.e_model", AFile::live_photo_companion_exclusion_condition(), AFile::album_filter_sql("a"), AFile::search_exclusion_condition("b"));
 
         let mut stmt = conn.prepare(query.as_str()).map_err(|e| e.to_string())?;
 
@@ -10984,11 +11039,9 @@ impl ALens {
             FROM afiles a
             JOIN afolders b ON a.folder_id = b.id
             WHERE a.e_lens_make IS NOT NULL AND a.e_lens_model IS NOT NULL
-                AND a.id NOT IN (
-                    SELECT live_photo_video_id FROM afiles WHERE live_photo_video_id IS NOT NULL
-                ){} AND {}
+                AND {}{} AND {}
             GROUP BY UPPER(a.e_lens_make), a.e_lens_model
-            ORDER BY UPPER(a.e_lens_make), a.e_lens_model", AFile::album_filter_sql("a"), AFile::search_exclusion_condition("b"));
+            ORDER BY UPPER(a.e_lens_make), a.e_lens_model", AFile::live_photo_companion_exclusion_condition(), AFile::album_filter_sql("a"), AFile::search_exclusion_condition("b"));
 
         let mut stmt = conn.prepare(query.as_str()).map_err(|e| e.to_string())?;
 
@@ -11066,11 +11119,9 @@ impl ALocation {
             WHERE (COALESCE(a.geo_cc, '') <> ''
                 OR COALESCE(a.geo_admin1, '') <> ''
                 OR COALESCE(a.geo_name, '') <> '')
-                AND a.id NOT IN (
-                    SELECT live_photo_video_id FROM afiles WHERE live_photo_video_id IS NOT NULL
-                ){} AND {}
+                AND {}{} AND {}
             GROUP BY COALESCE(a.geo_cc, ''), COALESCE(a.geo_admin1, ''), COALESCE(a.geo_name, '')
-            ORDER BY a.geo_cc, a.geo_admin1, a.geo_name", AFile::album_filter_sql("a"), AFile::search_exclusion_condition("b"));
+            ORDER BY a.geo_cc, a.geo_admin1, a.geo_name", AFile::live_photo_companion_exclusion_condition(), AFile::album_filter_sql("a"), AFile::search_exclusion_condition("b"));
 
         let mut stmt = conn.prepare(query.as_str()).map_err(|e| e.to_string())?;
 

@@ -302,18 +302,6 @@ pub(crate) fn apple_aae_sidecar_paths(file_path: &str) -> Vec<PathBuf> {
     paths
 }
 
-pub(crate) fn delete_apple_aae_sidecars(file_path: &str, permanently: bool) -> Result<(), String> {
-    for sidecar in apple_aae_sidecar_paths(file_path) {
-        let sidecar_path = sidecar.to_string_lossy();
-        if permanently {
-            t_utils::delete_file_permanently(&sidecar_path)?;
-        } else {
-            t_utils::trash_path(&sidecar_path)?;
-        }
-    }
-    Ok(())
-}
-
 /// Copy Apple edit sidecars alongside an imported file. The destination file
 /// name may have received a conflict suffix, so derive each sidecar name from
 /// the final destination rather than copying its source name verbatim.
@@ -574,7 +562,7 @@ where
         let Some(target_path) = target.to_str() else {
             continue;
         };
-        if let Some(id) = AFile::fetch(folder_id, target_path)?.and_then(|file| file.id) {
+        for id in AFile::fetch_ids_for_target_name(folder_id, target_path)? {
             if !source_file_ids.contains(&id) && !replaced.contains(&id) {
                 replaced.push(id);
             }

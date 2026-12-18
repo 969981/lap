@@ -1708,7 +1708,7 @@ pub fn move_file_to_path_with_policy(
     }
 
     if policy != FileConflictPolicy::Replace || !destination.exists() {
-        if fs::rename(source, &destination).is_ok() {
+        if crate::t_batch_rename::rename_exclusive(source, destination).is_ok() {
             println!("File moved successfully: {}", destination.display());
             return Ok(TransferResult::new(&destination, None));
         }
@@ -1724,7 +1724,7 @@ pub fn move_file_to_path_with_policy(
     })?;
     if let Err(remove_error) = fs::remove_file(source) {
         let rollback_error = TransferResult::new(&destination, backup)
-            .rollback_move(source)
+            .rollback_copy()
             .err();
         return Err(match rollback_error {
             Some(rollback_error) => format!(
@@ -2455,7 +2455,7 @@ pub(crate) fn is_case_only_rename(old: &Path, new: &Path) -> bool {
     }
     #[cfg(windows)]
     {
-        true
+        paths_refer_to_same_item(old, new)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -4554,8 +4554,14 @@ pub fn meta_date_to_timestamp(date: &str) -> Option<i64> {
     let dt =
         chrono::NaiveDate::from_ymd_opt(year, month, day)?.and_hms_opt(hour, minute, second)?;
 
-    // Treat EXIF time as local time (without timezone information)
-    let local_dt = Local.from_local_datetime(&dt).single()?;
+    // Treat EXIF time as local time (without timezone information),
+    // handling DST fall-back (Ambiguous) and spring-forward (None) windows.
+    let local_dt = match Local.from_local_datetime(&dt) {
+        chrono::LocalResult::Single(t) | chrono::LocalResult::Ambiguous(t, _) => t,
+        chrono::LocalResult::None => Local
+            .from_local_datetime(&(dt + chrono::Duration::hours(1)))
+            .earliest()?,
+    };
     Some(local_dt.timestamp())
 }
 
