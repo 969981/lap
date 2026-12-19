@@ -346,7 +346,7 @@ fn ensure_db_storage_change_allowed(
         );
     }
 
-    if *status_state.0.lock().unwrap() {
+    if *status_state.0.lock().unwrap_or_else(|e| e.into_inner()) {
         return Err("Cannot change database storage while face indexing is running.".to_string());
     }
 
@@ -425,12 +425,50 @@ pub fn edit_library(id: &str, name: &str) -> Result<(), String> {
     t_config::edit_library(id, name)
 }
 
+fn cancel_all_library_background_jobs(app_handle: &tauri::AppHandle) {
+    if let Some(state) = app_handle.try_state::<IndexCancellation>() {
+        if let Ok(mut flags) = state.0.lock() {
+            for flag in flags.values_mut() {
+                *flag = true;
+            }
+        }
+    }
+    if let Some(state) = app_handle.try_state::<crate::t_face::FaceIndexCancellation>() {
+        let mut cancelled = state.0.lock().unwrap_or_else(|e| e.into_inner());
+        *cancelled = true;
+    }
+    if let Some(state) = app_handle.try_state::<crate::t_dedup::DedupState>() {
+        state.cancel_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    if let Some(state) = app_handle.try_state::<crate::t_similar::SimilarState>() {
+        state.cancel_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    if let Some(state) = app_handle.try_state::<ImportCancellation>() {
+        let mut import = state.0.lock().unwrap_or_else(|e| e.into_inner());
+        import.cancelled = true;
+    }
+    t_utils::cancel_folder_mtime_sync();
+}
+
 /// remove a library (also deletes the database file)
 #[tauri::command]
-pub async fn remove_library(id: String) -> Result<(), String> {
+pub async fn remove_library(app_handle: tauri::AppHandle, id: String) -> Result<(), String> {
+    let removing_active = t_config::current_library_id().ok().as_deref() == Some(id.as_str());
+    if removing_active {
+        cancel_all_library_background_jobs(&app_handle);
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = FILE_REFRESH_LIBRARY_LOCK.write().map_err(|e| e.to_string())?;
-        t_config::remove_library(&id)
+        let is_active = t_config::current_library_id().ok().as_deref() == Some(id.as_str());
+        if is_active {
+            t_utils::clear_album_accessibility();
+            t_sqlite::clear_conn_pool();
+        }
+        t_config::remove_library(&id)?;
+        if is_active {
+            let _ = t_sqlite::create_db();
+        }
+        Ok(())
     }).await.map_err(|e| e.to_string())?
 }
 
@@ -443,6 +481,7 @@ pub fn is_database_corrupted() -> bool {
 /// switch to a different library
 #[tauri::command]
 pub async fn switch_library(app_handle: tauri::AppHandle, id: String) -> Result<(), String> {
+    cancel_all_library_background_jobs(&app_handle);
     // The blocking task reports whether the target library turned out to be corrupt, deciding from
     // create_db's returned error itself rather than re-reading the process-global flag afterwards
     // (which a concurrent switch could resolve against a different library).
@@ -919,6 +958,9 @@ pub async fn count_folder(path: String, file_types: Option<i64>, excluded_folder
 /// create a new folder
 #[tauri::command]
 pub fn create_folder(path: &str, folder_name: &str) -> Option<String> {
+    if crate::t_batch_rename::validate_name(folder_name).is_err() {
+        return None;
+    }
     let folder_path = t_utils::get_file_path(path, folder_name);
     t_utils::create_new_folder(&folder_path)
 }
@@ -926,6 +968,7 @@ pub fn create_folder(path: &str, folder_name: &str) -> Option<String> {
 /// rename a folder
 #[tauri::command]
 pub fn rename_folder(folder_path: &str, new_folder_name: &str) -> Result<Option<String>, String> {
+    crate::t_batch_rename::validate_name(new_folder_name)?;
     let _xmp_activity = crate::metadata::files::SidecarLease::mutation()?;
     let new_folder_path = t_utils::rename_folder(folder_path, new_folder_name);
 
@@ -2970,7 +3013,17 @@ pub async fn import_file(
     .map_err(|error| format!("Failed to import file: {error}"))?
 }
 
+fn validate_import_destination(folder_id: i64, folder_path: &str) -> Result<(), String> {
+    let folder = AFolder::fetch(folder_path)?
+        .ok_or_else(|| format!("Import destination folder is not in the library: {}", folder_path))?;
+    if folder.id != Some(folder_id) {
+        return Err(format!("Import destination folder ID mismatch for: {}", folder_path));
+    }
+    Ok(())
+}
+
 fn import_single_file(file_path: &str, folder_id: i64, folder_path: &str) -> Result<AFile, String> {
+    validate_import_destination(folder_id, folder_path)?;
     t_utils::require_local_content(Path::new(file_path)).map_err(|error| error.to_string())?;
     // Validate the source is a supported type *before* copying.
     t_utils::get_file_type(file_path)
@@ -3019,6 +3072,7 @@ pub async fn import_files(
 ) -> Result<Vec<(String, String)>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         with_current_library(&library_id, || {
+            validate_import_destination(folder_id, &folder_path)?;
             let paths = file_paths.iter().map(Path::new).collect::<Vec<_>>();
             // Small selections can afford content-ID verification; large batches
             // use the same filename pairing as folder imports to stay linear.
@@ -3097,6 +3151,7 @@ pub fn import_and_organize(
     completed_paths: Vec<String>,
     group_raw_jpeg_pairs: bool,
 ) -> Result<(), String> {
+    let import_library_id = t_config::current_library_id()?;
     {
         let mut import = state.0.lock().map_err(|_| "Import cancellation state is unavailable")?;
         if import.running {
@@ -3105,21 +3160,33 @@ pub fn import_and_organize(
         import.cancelled = false;
         import.running = true;
     }
-    let cancellation = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let result = t_utils::import_and_organize(
-            album_id,
-            &source_path,
-            &destination_path,
-            &layout,
-            completed_paths.into_iter().collect(),
-            group_raw_jpeg_pairs,
-            |progress| { let _ = app_handle.emit("import-organize-progress", progress); },
-            || cancellation.lock().map(|import| import.cancelled).unwrap_or(true),
-        );
-        if let Ok(mut import) = cancellation.lock() {
+    struct ImportRunGuard(std::sync::Arc<std::sync::Mutex<ImportState>>);
+    impl Drop for ImportRunGuard {
+        fn drop(&mut self) {
+            let mut import = self.0.lock().unwrap_or_else(|e| e.into_inner());
             import.running = false;
         }
+    }
+    let cancellation = state.0.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let guard = ImportRunGuard(cancellation.clone());
+        let cancel_library_id = import_library_id.clone();
+        let result = with_current_library(&import_library_id, || {
+            t_utils::import_and_organize(
+                album_id,
+                &source_path,
+                &destination_path,
+                &layout,
+                completed_paths.into_iter().collect(),
+                group_raw_jpeg_pairs,
+                |progress| { let _ = app_handle.emit("import-organize-progress", progress); },
+                || {
+                    cancellation.lock().map(|import| import.cancelled).unwrap_or(true)
+                        || t_config::current_library_id().ok().as_deref() != Some(cancel_library_id.as_str())
+                },
+            )
+        });
+        drop(guard);
         let payload = match result {
             Ok(result) => ImportOrganizeFinished { result: Some(result), error: None },
             Err(error) => ImportOrganizeFinished { result: None, error: Some(error) },
@@ -3177,6 +3244,10 @@ async fn import_url_inner(
     folder_id: i64,
     folder_path: String,
 ) -> Result<Option<AFile>, String> {
+    let library_id = t_config::current_library_id()?;
+    with_current_library(&library_id, || {
+        validate_import_destination(folder_id, &folder_path)
+    })?;
     let response = reqwest::get(url)
         .await
         .map_err(|e| format!("Failed to download image: {}", e))?;
@@ -3224,10 +3295,18 @@ async fn import_url_inner(
             })
             .or_else(|| t_utils::save_bytes_to_folder(&bytes, &mime, &dest_folder))
             .ok_or_else(|| "Failed to save downloaded image".to_string())?;
-        let file_type = t_utils::get_file_type(&new_path)
-            .ok_or_else(|| format!("Unsupported file type: {}", new_path))?;
+        let file_type = t_utils::get_file_type(&new_path).ok_or_else(|| {
+            let _ = std::fs::remove_file(&new_path);
+            format!("Unsupported file type: {}", new_path)
+        })?;
         let now = chrono::Utc::now().timestamp_millis();
-        let (file, _) = AFile::add_to_db(folder_id, &new_path, file_type, now)?;
+        let (file, _) = with_current_library(&library_id, || {
+            AFile::add_to_db(folder_id, &new_path, file_type, now)
+        })
+        .map_err(|err| {
+            let _ = std::fs::remove_file(&new_path);
+            err
+        })?;
         Ok(Some(file))
     })
     .await
@@ -3311,6 +3390,7 @@ pub async fn import_file_bytes(
     if bytes.is_empty() {
         return Err("Dropped file is empty".to_string());
     }
+    let library_id = t_config::current_library_id()?;
     let dest_folder = folder_path.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let new_path = t_utils::save_bytes_with_name(&bytes, &name, &dest_folder)
@@ -3320,7 +3400,13 @@ pub async fn import_file_bytes(
             format!("Unsupported file type: {}", new_path)
         })?;
         let now = chrono::Utc::now().timestamp_millis();
-        let (file, _) = AFile::add_to_db(folder_id, &new_path, file_type, now)?;
+        let (file, _) = with_current_library(&library_id, || {
+            AFile::add_to_db(folder_id, &new_path, file_type, now)
+        })
+        .map_err(|err| {
+            let _ = std::fs::remove_file(&new_path);
+            err
+        })?;
         Ok(Some(file))
     })
     .await
@@ -3628,6 +3714,7 @@ pub(crate) fn import_clipboard_paths(
     folder_path: &str,
     group_raw_jpeg_pairs: bool,
 ) -> Result<Vec<AFile>, String> {
+    validate_import_destination(folder_id, folder_path)?;
     let mut seen = HashSet::new();
     let paths = paths.into_iter().filter_map(|path| {
         let path = path.as_ref();
@@ -5562,7 +5649,7 @@ pub async fn change_video_thumbnail(
             AThumb::get_or_create_thumb(
                 file_id, file.file_path.as_deref().unwrap_or_default(), 2,
                 file.e_orientation.unwrap_or(1) as i32, thumbnail_size.clamp(64, 2048),
-                RawDisplayOptions::default(), true, file.duration.map(|d| d as u64), Some(seek_percent), false,
+                RawDisplayOptions::default(), true, file.duration.filter(|&d| d > 0).map(|d| d as u64), Some(seek_percent), false,
             )
         })
     }).await.map_err(|e| format!("Thumbnail task failed: {e}"))?
@@ -6362,9 +6449,15 @@ pub fn dedup_get_group_items(
 pub async fn dedup_delete(
     request: crate::t_dedup::DedupDeleteRequest,
 ) -> Result<crate::t_dedup::DedupDeleteResult, String> {
-    tauri::async_runtime::spawn_blocking(move || crate::t_dedup::delete(request))
-        .await
-        .map_err(|e| format!("Failed to run dedup delete: {}", e))?
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(library_id) = request.library_id.clone() {
+            with_current_library(&library_id, || crate::t_dedup::delete(request))
+        } else {
+            crate::t_dedup::delete(request)
+        }
+    })
+    .await
+    .map_err(|e| format!("Failed to run dedup delete: {}", e))?
 }
 
 // ----------------------------------------------------------------------------
@@ -6377,11 +6470,16 @@ pub fn get_db_storage_info() -> Result<Vec<t_storage::DbStorageInfo>, String> {
 }
 
 #[tauri::command]
-pub fn backup_databases(
+pub async fn backup_databases(
     library_ids: Vec<String>,
     dest_path: String,
 ) -> Result<t_storage::BackupResult, String> {
-    t_storage::backup_databases(&library_ids, &dest_path)
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = FILE_REFRESH_LIBRARY_LOCK.write().map_err(|e| e.to_string())?;
+        t_storage::backup_databases(&library_ids, &dest_path)
+    })
+    .await
+    .map_err(|e| format!("Failed to join backup task: {e}"))?
 }
 
 #[tauri::command]
@@ -6390,11 +6488,18 @@ pub fn parse_backup_file(path: String) -> Result<t_storage::BackupMetaData, Stri
 }
 
 #[tauri::command]
-pub fn restore_databases(
+pub async fn restore_databases(
+    app_handle: tauri::AppHandle,
     backup_path: String,
     selections: Vec<t_storage::RestoreSelection>,
 ) -> Result<t_storage::RestoreResult, String> {
-    t_storage::restore_databases(&backup_path, &selections)
+    cancel_all_library_background_jobs(&app_handle);
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = FILE_REFRESH_LIBRARY_LOCK.write().map_err(|e| e.to_string())?;
+        t_storage::restore_databases(&backup_path, &selections)
+    })
+    .await
+    .map_err(|e| format!("Failed to join restore task: {e}"))?
 }
 
 #[cfg(test)]

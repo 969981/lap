@@ -362,9 +362,7 @@ impl Album {
             let size = size.max(0) as u64;
             catalog.files += 1;
             catalog.size += size;
-            let relative = Path::new(&folder)
-                .strip_prefix(expected_path)
-                .ok()
+            let relative = t_utils::strip_path_prefix_platform(Path::new(&folder), Path::new(expected_path))
                 .map(|folder| folder.join(name));
             if let Some(relative) = relative.filter(|path| {
                 path.components()
@@ -403,7 +401,7 @@ impl Album {
             .map_err(|e| e.to_string())?;
         drop(stmt);
         for (id, path) in folders {
-            let Ok(relative) = Path::new(&path).strip_prefix(expected_path) else {
+            let Some(relative) = t_utils::strip_path_prefix_platform(Path::new(&path), Path::new(expected_path)) else {
                 // Do not guess, delete, or merge historical records outside the current tree.
                 continue;
             };
@@ -416,7 +414,7 @@ impl Album {
             let updated = if relative.as_os_str().is_empty() {
                 PathBuf::from(target)
             } else {
-                Path::new(target).join(relative)
+                Path::new(target).join(&relative)
             };
             tx.execute(
                 "UPDATE afolders SET path=?2,name=CASE WHEN ?3 THEN ?4 ELSE name END WHERE id=?1",
@@ -8222,7 +8220,7 @@ impl AFile {
         params: &ImageSearchParams,
     ) -> Result<Option<Vec<f32>>, String> {
         if !params.search_text.is_empty() {
-            let mut engine = state.0.lock().unwrap();
+            let mut engine = state.0.lock().map_err(|e| e.to_string())?;
             Ok(Some(engine.encode_text(&params.search_text)?))
         } else if let Some(file_id) = params.file_id.filter(|&id| id > 0) {
             match Self::get_embedding_by_id(file_id) {
@@ -8268,7 +8266,7 @@ impl AFile {
         }
 
         // 4. Generate embedding
-        let mut engine = state.0.lock().unwrap();
+        let mut engine = state.0.lock().map_err(|e| e.to_string())?;
 
         let encode_original = |engine: &mut t_ai::AiEngine| {
             if !t_utils::content_readable(&file_path) {
@@ -8768,7 +8766,10 @@ impl AThumb {
     pub fn clean_unused_cache(library_id: Option<&str>) -> Result<ThumbnailCacheCleanupResult, String> {
         // Resolve target library: explicit id (any library) or current (legacy behavior).
         let target_library_id = match library_id {
-            Some(id) if !id.is_empty() => id.to_string(),
+            Some(id) if !id.is_empty() => {
+                crate::t_config::validate_registered_library_id(id)?;
+                id.to_string()
+            }
             _ => Self::get_current_library_id(),
         };
 

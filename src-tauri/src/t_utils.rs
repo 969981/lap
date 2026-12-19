@@ -1055,24 +1055,80 @@ fn compare_relink_directory(
     Ok(result)
 }
 
+pub(crate) fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{}", rest));
+        }
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+        path
+    }
+    #[cfg(not(windows))]
+    {
+        path
+    }
+}
+
+pub(crate) fn strip_path_prefix_platform(path: &Path, base: &Path) -> Option<PathBuf> {
+    if let Ok(rel) = path.strip_prefix(base) {
+        return Some(rel.to_path_buf());
+    }
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        let path_comps: Vec<_> = path.components().collect();
+        let base_comps: Vec<_> = base.components().collect();
+        if base_comps.len() > path_comps.len() {
+            return None;
+        }
+        for (p, b) in path_comps.iter().zip(base_comps.iter()) {
+            if p.as_os_str().to_string_lossy().to_lowercase()
+                != b.as_os_str().to_string_lossy().to_lowercase()
+            {
+                return None;
+            }
+        }
+        let mut rel = PathBuf::new();
+        for comp in &path_comps[base_comps.len()..] {
+            rel.push(comp.as_os_str());
+        }
+        Some(rel)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        None
+    }
+}
+
 // Filesystem preflight may wait on an offline NAS. Never run it under library/writer locks.
 pub(crate) fn validate_relink_location(
     expected_path: &str,
     target: &str,
     locations: &[String],
 ) -> Result<PathBuf, String> {
-    let target = fs::canonicalize(target).map_err(|_| "album.relink.errors.unavailable")?;
+    let target = strip_windows_verbatim_prefix(
+        fs::canonicalize(target).map_err(|_| "album.relink.errors.unavailable")?,
+    );
     if !target.is_dir() {
         return Err("album.relink.errors.unavailable".into());
     }
     fs::read_dir(&target).map_err(|_| "album.relink.errors.unavailable")?;
-    let old = fs::canonicalize(expected_path).unwrap_or_else(|_| PathBuf::from(expected_path));
-    if target == old {
+    let old = fs::canonicalize(expected_path)
+        .map(strip_windows_verbatim_prefix)
+        .unwrap_or_else(|_| strip_windows_verbatim_prefix(PathBuf::from(expected_path)));
+    if strip_path_prefix_platform(&target, &old).is_some_and(|r| r.as_os_str().is_empty()) {
         return Err("album.relink.errors.same".into());
     }
     for path in locations {
-        let other = fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
-        if target.starts_with(&other) || other.starts_with(&target) {
+        let other = fs::canonicalize(path)
+            .map(strip_windows_verbatim_prefix)
+            .unwrap_or_else(|_| strip_windows_verbatim_prefix(PathBuf::from(path)));
+        if strip_path_prefix_platform(&target, &other).is_some()
+            || strip_path_prefix_platform(&other, &target).is_some()
+        {
             return Err("album.relink.errors.overlap".into());
         }
     }
@@ -1378,7 +1434,7 @@ pub fn rename_folder(folder_path: &str, new_folder_name: &str) -> Option<String>
 /// Checks if a path exists, and if so, returns a new unique path
 /// by appending a number like (1), (2), etc.
 fn get_unique_path(path: PathBuf) -> PathBuf {
-    if !path.exists() {
+    if fs::symlink_metadata(&path).is_err() {
         return path;
     }
 
@@ -1398,7 +1454,7 @@ fn get_unique_path(path: PathBuf) -> PathBuf {
 
         let new_path = parent_dir.join(&new_name);
 
-        if !new_path.exists() {
+        if fs::symlink_metadata(&new_path).is_err() {
             return new_path;
         }
         i += 1;
@@ -1453,7 +1509,7 @@ pub fn resolve_file_transfer_destination(
     resolve_transfer_destination(Path::new(file_path), dest_folder, policy)
 }
 
-fn paths_refer_to_same_item(left: &Path, right: &Path) -> bool {
+pub(crate) fn paths_refer_to_same_item(left: &Path, right: &Path) -> bool {
     match (left.canonicalize(), right.canonicalize()) {
         (Ok(left), Ok(right)) => left == right,
         _ => left == right,
@@ -2339,6 +2395,32 @@ fn validate_image_bytes(ext: &str, bytes: &[u8]) -> bool {
 
 /// Save bytes to a folder preserving the original file name.
 /// If the target already exists, append a numeric suffix like `(1)`.
+fn write_unique_bytes(base_dest: PathBuf, bytes: &[u8]) -> Option<String> {
+    for _ in 0..1024 {
+        let destination = get_unique_path(base_dest.clone());
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&destination)
+        {
+            Ok(mut file) => {
+                if let Err(e) = std::io::Write::write_all(&mut file, bytes) {
+                    eprintln!("Failed to write file: {}", e);
+                    let _ = fs::remove_file(&destination);
+                    return None;
+                }
+                return destination.to_str().map(|s| s.to_string());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                eprintln!("Failed to create file: {}", e);
+                return None;
+            }
+        }
+    }
+    None
+}
+
 pub fn save_bytes_with_name(bytes: &[u8], name: &str, dest_folder: &str) -> Option<String> {
     let filename = Path::new(name)
         .file_name()
@@ -2346,16 +2428,7 @@ pub fn save_bytes_with_name(bytes: &[u8], name: &str, dest_folder: &str) -> Opti
         .filter(|item| !item.trim().is_empty())?;
     let mut destination = PathBuf::from(dest_folder);
     destination.push(filename);
-    let destination = get_unique_path(destination);
-
-    let mut file = fs::File::create(&destination)
-        .map_err(|e| eprintln!("Failed to create file: {}", e))
-        .ok()?;
-    std::io::Write::write_all(&mut file, bytes)
-        .map_err(|e| eprintln!("Failed to write file: {}", e))
-        .ok()?;
-    println!("File saved with name: {}", destination.display());
-    destination.to_str().map(|s| s.to_string())
+    write_unique_bytes(destination, bytes)
 }
 
 /// Save downloaded bytes to a folder preserving the original file name when possible.
@@ -2394,16 +2467,7 @@ pub fn save_downloaded_bytes_with_name(
 
     let mut destination = PathBuf::from(dest_folder);
     destination.push(filename);
-    let destination = get_unique_path(destination);
-
-    let mut file = fs::File::create(&destination)
-        .map_err(|e| eprintln!("Failed to create file: {}", e))
-        .ok()?;
-    std::io::Write::write_all(&mut file, bytes)
-        .map_err(|e| eprintln!("Failed to write file: {}", e))
-        .ok()?;
-    println!("File saved from URL: {}", destination.display());
-    destination.to_str().map(|s| s.to_string())
+    write_unique_bytes(destination, bytes)
 }
 
 /// Save downloaded bytes to a folder with auto-generated name.
@@ -2420,16 +2484,7 @@ pub fn save_bytes_to_folder(bytes: &[u8], content_type: &str, dest_folder: &str)
     let name = format!("IMG_{}.{}", now.format("%Y%m%d_%H%M%S"), ext);
     let mut destination = PathBuf::from(dest_folder);
     destination.push(&name);
-    let destination = get_unique_path(destination);
-
-    let mut file = fs::File::create(&destination)
-        .map_err(|e| eprintln!("Failed to create file: {}", e))
-        .ok()?;
-    std::io::Write::write_all(&mut file, bytes)
-        .map_err(|e| eprintln!("Failed to write file: {}", e))
-        .ok()?;
-    println!("File saved from URL: {}", destination.display());
-    destination.to_str().map(|s| s.to_string())
+    write_unique_bytes(destination, bytes)
 }
 
 pub(crate) fn is_case_only_rename(old: &Path, new: &Path) -> bool {
@@ -2902,6 +2957,10 @@ pub async fn wait_for_album_scan_end(album_id: i64) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn cancel_folder_mtime_sync() {
+    FOLDER_SYNC_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
 fn sync_generation_valid(generation: u64) -> bool {
     FOLDER_SYNC_GENERATION.load(std::sync::atomic::Ordering::SeqCst) == generation
 }
@@ -3056,7 +3115,13 @@ fn sync_dirty_folders_by_mtime(
         };
         dirty_folder_count += 1;
 
-        let child_scan = scan_new_child_folders(folder.album_id, &folder.path, false, &mut folder_path_migrations)?;
+        let child_scan = match scan_new_child_folders(folder.album_id, &folder.path, false, &mut folder_path_migrations) {
+            Ok(scan) => scan,
+            Err(error) => {
+                eprintln!("Skipping unreadable folder during mtime sync ({}): {}", folder.path, error);
+                continue;
+            }
+        };
         new_folder_count += child_scan.folders.len() as u32;
         deleted_folder_count += child_scan.deleted_folder_count;
         if !deferred_albums.contains(&folder.album_id) {
@@ -3065,12 +3130,18 @@ fn sync_dirty_folders_by_mtime(
             }
         }
 
-        let outcome = sync_folder_direct_files(
+        let outcome = match sync_folder_direct_files(
             folder_id,
             folder.album_id,
             &folder.path,
             FolderSyncOptions { generation, full_live_photo_reindex: needs_live_photo_reindex, ..Default::default() },
-        )?;
+        ) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                eprintln!("Skipping folder direct sync ({}): {}", folder.path, error);
+                continue;
+            }
+        };
         if sync_generation_valid(generation) {
             FolderScanState::save_counts([(folder_id, &outcome.counts)])?;
         }
@@ -5116,6 +5187,7 @@ async fn process_thumbnail_task(
         .map_err(|e| format!("Failed to acquire embedding permit: {}", e))?;
 
     let app_handle_for_embedding = app_handle.clone();
+    let embedding_library_id = task.library_id.clone();
     let file_id = task.file_id;
     let file_path = task.file_path.clone();
     let embedding_ok = tauri::async_runtime::spawn_blocking(move || {
@@ -5124,7 +5196,9 @@ async fn process_thumbnail_task(
             return false;
         }
         let ai_state: State<crate::t_ai::AiState> = app_handle_for_embedding.state();
-        match crate::t_sqlite::AFile::generate_embedding(&ai_state, file_id) {
+        match crate::t_cmds::with_current_library(&embedding_library_id, || {
+            crate::t_sqlite::AFile::generate_embedding(&ai_state, file_id)
+        }) {
             Ok(_) => true,
             Err(e) => {
                 eprintln!("Failed to generate embedding for {}: {}", file_path, e);
@@ -5303,7 +5377,9 @@ pub async fn index_album_worker(
                 .ok()
                 .map(|info| info.inode as i64)
                 .filter(|inode| *inode != 0);
-            AFolder::migrate_path_by_inode(album_id, &directory_path, inode)?;
+            crate::t_cmds::with_current_library(&scan_library_id, || {
+                AFolder::migrate_path_by_inode(album_id, &directory_path, inode)
+            })?;
             let depth = entry.depth();
             directory_state_stack.truncate(depth);
             if let Some(&parent_index) = directory_state_stack.last() {
@@ -5352,16 +5428,22 @@ pub async fn index_album_worker(
                 if let Some(marker) = &index_marker {
                     marker.record_file(&path_str);
                 }
-                if let Some(outcome) = index_single_file(
-                    &album.path,
-                    album_id,
-                    &path_str,
-                    ftype,
-                    thumbnail_size,
-                    prefer_embedded_raw_thumbnail,
-                    current_scan_time,
-                    album.small_image_filter,
-                ) {
+                let index_outcome = crate::t_cmds::with_current_library(&scan_library_id, || {
+                    Ok(index_single_file(
+                        &album.path,
+                        album_id,
+                        &path_str,
+                        ftype,
+                        thumbnail_size,
+                        prefer_embedded_raw_thumbnail,
+                        current_scan_time,
+                        album.small_image_filter,
+                    ))
+                });
+                let Ok(outcome_opt) = index_outcome else {
+                    break;
+                };
+                if let Some(outcome) = outcome_opt {
                     let file_size = outcome
                         .task
                         .as_ref()
@@ -5460,100 +5542,104 @@ pub async fn index_album_worker(
         .map(|flags| flags.get(&album_id) == Some(&true))
         .unwrap_or(true);
     let scan_complete = !is_cancelled && !scan_failed;
-    if scan_complete {
-        let _ = Album::update_progress(album_id, final_snapshot.processed, final_snapshot.total);
-    } else if scan_failed {
-        final_snapshot.failed += 1;
-        let _ = Album::update_progress(album_id, previous_indexed, previous_total);
-    }
-
-    // Delete files that are in DB but not in file system (Mark-and-Sweep)
-    if scan_complete {
-        if let Err(error) = AFolder::ensure_subfolder_states(album_id, &folder_subfolder_states) {
-            eprintln!(
-                "Failed to persist folder subfolder states for album {}: {}",
-                album_id, error
-            );
-        }
-        if let Err(error) = AFolder::delete_unseen_in_album(
-            album_id,
-            &folder_subfolder_states,
-        ) {
-            eprintln!("Failed to remove stale folders from album {}: {}", album_id, error);
+    let (merged_count, _merged_size) = crate::t_cmds::with_current_library(&scan_library_id, || -> Result<(u64, u64), String> {
+        if scan_complete {
+            let _ = Album::update_progress(album_id, final_snapshot.processed, final_snapshot.total);
+        } else if scan_failed {
+            final_snapshot.failed += 1;
+            let _ = Album::update_progress(album_id, previous_indexed, previous_total);
         }
 
-        let folders = AFolder::get_in_album(album_id)?;
-        if let Err(error) = FolderScanState::save_counts(folders.iter()
-            .filter_map(|folder| Some((folder.id?, directory_counts.get(&folder.path)?)))) {
-            eprintln!("Failed to save directory scan counts for album {album_id}: {error}");
-        }
+        // Delete files that are in DB but not in file system (Mark-and-Sweep)
+        if scan_complete {
+            if let Err(error) = AFolder::ensure_subfolder_states(album_id, &folder_subfolder_states) {
+                eprintln!(
+                    "Failed to persist folder subfolder states for album {}: {}",
+                    album_id, error
+                );
+            }
+            if let Err(error) = AFolder::delete_unseen_in_album(
+                album_id,
+                &folder_subfolder_states,
+            ) {
+                eprintln!("Failed to remove stale folders from album {}: {}", album_id, error);
+            }
 
-        println!("Cleaning up removed files from DB for album {}", album_id);
-        let deleted_count = AFile::delete_unseen_in_album(album_id, current_scan_time).unwrap_or(0);
-        if deleted_count > 0 {
-            println!("Deleted {} stale records from DB.", deleted_count);
-        }
+            let folders = AFolder::get_in_album(album_id)?;
+            if let Err(error) = FolderScanState::save_counts(folders.iter()
+                .filter_map(|folder| Some((folder.id?, directory_counts.get(&folder.path)?)))) {
+                eprintln!("Failed to save directory scan counts for album {album_id}: {error}");
+            }
 
-        if let Err(error) = pair_live_photos_after_album_index(album_id) {
-            eprintln!(
-                "Failed to pair Live Photos after indexing album {}: {}",
-                album_id, error
-            );
-        }
-        if let Err(error) = reconcile_raw_jpeg_pairs_after_album_index(
-            album_id,
-            group_raw_jpeg_pairs,
-        ) {
-            eprintln!(
-                "Failed to pair RAW+JPEG files after indexing album {}: {}",
-                album_id, error
-            );
-        }
-    }
+            println!("Cleaning up removed files from DB for album {}", album_id);
+            let deleted_count = AFile::delete_unseen_in_album(album_id, current_scan_time).unwrap_or(0);
+            if deleted_count > 0 {
+                println!("Deleted {} stale records from DB.", deleted_count);
+            }
 
-    let (merged_count, merged_size) = if scan_complete {
-        Album::merged_file_stats_in_album(album_id).unwrap_or((0, 0))
-    } else {
-        (0, 0)
-    };
-
-    if scan_complete {
-        // Only a successful explicit full scan restores automatic reconciliation.
-        if final_snapshot.failed == 0 && metadata_failures.count() == 0 {
-            if let Err(error) = Album::clear_relink_protection(album_id) {
-                eprintln!("Failed to clear Relink protection for album {album_id}: {error}");
+            if let Err(error) = pair_live_photos_after_album_index(album_id) {
+                eprintln!(
+                    "Failed to pair Live Photos after indexing album {}: {}",
+                    album_id, error
+                );
+            }
+            if let Err(error) = reconcile_raw_jpeg_pairs_after_album_index(
+                album_id,
+                group_raw_jpeg_pairs,
+            ) {
+                eprintln!(
+                    "Failed to pair RAW+JPEG files after indexing album {}: {}",
+                    album_id, error
+                );
             }
         }
-        // Update last scan time only after a complete filesystem traversal.
-        let _ = Album::update_last_scan_time(album_id, current_scan_time);
-        let _ = Album::update_last_scan_results(
-            album_id,
-            final_snapshot.skipped,
-            final_snapshot.skipped_size,
-            final_snapshot.failed,
-            final_snapshot.failed_size,
-            merged_count,
-            merged_size,
-        );
 
-        // Recount only after a complete traversal so an offline disk cannot
-        // replace the existing album totals with a partial result.
-        let _ = Album::recount_album(album_id);
-    }
+        let (merged_count, merged_size) = if scan_complete {
+            Album::merged_file_stats_in_album(album_id).unwrap_or((0, 0))
+        } else {
+            (0, 0)
+        };
 
-    // Record the final indexed count after recounting the visible files.
-    if scan_complete {
-        if let Ok(album) = Album::get_album_by_id(album_id) {
-            let total = album.total.unwrap_or(0) as u64;
-            let _ = Album::update_progress(album_id, total, total);
+        if scan_complete {
+            // Only a successful explicit full scan restores automatic reconciliation.
+            if final_snapshot.failed == 0 && metadata_failures.count() == 0 {
+                if let Err(error) = Album::clear_relink_protection(album_id) {
+                    eprintln!("Failed to clear Relink protection for album {album_id}: {error}");
+                }
+            }
+            // Update last scan time only after a complete filesystem traversal.
+            let _ = Album::update_last_scan_time(album_id, current_scan_time);
+            let _ = Album::update_last_scan_results(
+                album_id,
+                final_snapshot.skipped,
+                final_snapshot.skipped_size,
+                final_snapshot.failed,
+                final_snapshot.failed_size,
+                merged_count,
+                merged_size,
+            );
+
+            // Recount only after a complete traversal so an offline disk cannot
+            // replace the existing album totals with a partial result.
+            let _ = Album::recount_album(album_id);
         }
-    }
 
-    // 5. Set album cover if needed (must happen before index_finished event)
-    // so frontend refresh gets the latest cover_file_id immediately.
-    if scan_complete {
-        let _ = Album::auto_set_cover(album_id);
-    }
+        // Record the final indexed count after recounting the visible files.
+        if scan_complete {
+            if let Ok(album) = Album::get_album_by_id(album_id) {
+                let total = album.total.unwrap_or(0) as u64;
+                let _ = Album::update_progress(album_id, total, total);
+            }
+        }
+
+        // 5. Set album cover if needed (must happen before index_finished event)
+        // so frontend refresh gets the latest cover_file_id immediately.
+        if scan_complete {
+            let _ = Album::auto_set_cover(album_id);
+        }
+        Ok((merged_count, merged_size))
+    })
+    .unwrap_or((0, 0));
 
     // Summary log
     let elapsed = scan_start.elapsed().as_secs_f64();
